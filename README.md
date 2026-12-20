@@ -8,6 +8,8 @@
 
 **pi-antigravity** is a [Pi Coding Agent](https://pi.dev) provider for Google Antigravity that talks **strictly through the official Antigravity CLI (`agy acp`)** over the Agent Client Protocol (ACP) — while keeping Pi's native experience intact.
 
+> **Ketor OMP fork:** the `omp` branch carries OMP-specific fixes and a self-contained AI_David project-extension deployment. See [Self-maintained OMP project extension](docs/OMP_SELF_MAINTAINED.md) for that installation and upstream-rebase workflow; the npm instructions below remain the upstream installation path.
+
 - **Account-safe (strictly ACP-only):** Never uses third-party OAuth clients, never spoofs Antigravity wire headers, and never sends direct requests to `cloudcode-pa` endpoints. All authentication, model access, and quota handling go exclusively through your installed official `agy` CLI.
 - **Works like native Pi:** Bridges Pi's active tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `read_url_content`, and custom Pi extensions) to `agy acp` over a local bearer-authenticated loopback MCP server so **Pi itself executes and renders every coding tool** with Pi's diffs, hooks, and permissions.
 - **Live thinking & session continuity:** Syncs Pi's thinking level (`Shift+Tab`) to `agy acp` `thought_level`, streams `agent_thought_chunk` into Pi's collapsible thinking blocks, forwards Pi's registered MCP servers, persists discovered models across restarts, and resumes ACP sessions via `session/load`.
