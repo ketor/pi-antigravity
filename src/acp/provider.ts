@@ -503,9 +503,10 @@ export function streamAntigravityAcp(
 
           await manager.syncEphemeralModelAndThinking(session, {
             modelId: model.id,
-            thinkingLevel: options?.disableReasoning
-              ? "off"
-              : (options?.reasoning ?? manager.ui.context?.thinkingLevel),
+            // Side-channel requests (e.g. title generation) default to `low`
+            // thinking when not explicitly requested so they don't inherit a
+            // primary session's `high`/`xhigh` level and stall for ~10s.
+            thinkingLevel: options?.disableReasoning ? "off" : (options?.reasoning ?? "low"),
             signal: options?.signal,
           });
 

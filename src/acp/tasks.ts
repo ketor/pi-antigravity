@@ -38,7 +38,13 @@ type WarmHelperState = {
   ownsClient: boolean;
   setAllowedTools?: (sessionId: string, tools: ReadonlySet<string> | undefined) => void;
   sessionId: string;
-  configOptions?: Array<{ id: string; category?: string; options?: Array<{ value: string }> }>;
+  configOptions?: Array<{
+    id: string;
+    category?: string;
+    currentValue?: string;
+    options?: Array<{ value: string }>;
+  }>;
+  currentThoughtLevel?: string;
   activeAllowedTools: ReadonlySet<string>;
   idleTimer?: ReturnType<typeof setTimeout>;
   lock: Promise<void>;
@@ -185,16 +191,22 @@ export async function runScopedAcpTask(options: AcpTaskOptions): Promise<AcpTask
       );
       if (modelOpt?.options?.some((o) => o.value === PREFERRED_TASK_MODEL)) {
         try {
-          await client.setConfigOption(
+          const modelRes = await client.setConfigOption(
             state.sessionId,
             modelOpt.id,
             PREFERRED_TASK_MODEL,
             options.signal,
           );
+          if (modelRes.configOptions?.length) {
+            state.configOptions = modelRes.configOptions;
+          }
         } catch {
           // Keep default model if switching fails.
         }
       }
+      state.currentThoughtLevel = state.configOptions?.find(
+        (o) => o.id === "thought_level" || o.category === "thought_level",
+      )?.currentValue;
       warmHelper = state;
     }
 
@@ -207,14 +219,21 @@ export async function runScopedAcpTask(options: AcpTaskOptions): Promise<AcpTask
       (o) => o.id === "thought_level" || o.category === "thought_level",
     );
     const targetLevel = options.thinking ? "high" : "low";
-    if (thoughtOpt?.options?.some((o) => o.value === targetLevel)) {
+    if (
+      state.currentThoughtLevel !== targetLevel &&
+      thoughtOpt?.options?.some((o) => o.value === targetLevel)
+    ) {
       try {
-        await state.client.setConfigOption(
+        const thoughtRes = await state.client.setConfigOption(
           state.sessionId,
           thoughtOpt.id,
           targetLevel,
           options.signal,
         );
+        if (thoughtRes.configOptions?.length) {
+          state.configOptions = thoughtRes.configOptions;
+        }
+        state.currentThoughtLevel = targetLevel;
       } catch {
         // Keep default thought level.
       }

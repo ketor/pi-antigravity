@@ -23,6 +23,8 @@ export type PiToolCallHandler = (call: IncomingPiToolCall) => void;
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const DEFAULT_TOOL_CALL_TIMEOUT_MS = 10 * 60 * 1000;
+const MCP_BRIDGE_KEEP_ALIVE_TIMEOUT_MS = 60_000;
+const MCP_BRIDGE_HEADERS_TIMEOUT_MS = 65_000;
 
 function safeTokenEquals(expected: string, actual: string): boolean {
   const a = Buffer.from(expected, "utf8");
@@ -126,6 +128,12 @@ export class PiMcpToolBridge {
     const server = createServer((req, res) => {
       void this.handleHttpRequest(req, res);
     });
+    // Long-running Pi tools (up to DEFAULT_TOOL_CALL_TIMEOUT_MS = 10 min) exceed
+    // Node/Bun's default 5-minute requestTimeout, and default 5s keepAliveTimeout
+    // drops loopback connections between LLM turns.
+    server.requestTimeout = 0;
+    server.keepAliveTimeout = MCP_BRIDGE_KEEP_ALIVE_TIMEOUT_MS;
+    server.headersTimeout = MCP_BRIDGE_HEADERS_TIMEOUT_MS;
 
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);

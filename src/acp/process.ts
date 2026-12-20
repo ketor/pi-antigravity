@@ -91,6 +91,10 @@ export class AcpClient {
     return Boolean(caps?.sessionCapabilities?.list ?? caps?.session_capabilities?.list);
   }
 
+  get dangerouslySkipPermissions(): boolean {
+    return Boolean(this.options.dangerouslySkipPermissions);
+  }
+
   get stderrTail(): string {
     return this.stderrLines.join("\n");
   }

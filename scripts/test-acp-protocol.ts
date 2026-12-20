@@ -125,6 +125,23 @@ import {
   utf8In.write(utf8Payload.subarray(0, splitIdx + 1));
   utf8In.write(utf8Payload.subarray(splitIdx + 1));
   assert.deepEqual(decodedTexts, ["你好世界🚀"]);
+
+  // Multiple NDJSON frames in one chunk + trailing partial line
+  const multiIn = new PassThrough();
+  const multiOut = new PassThrough();
+  const multiRpc = new AcpRpcConnection(multiIn, multiOut);
+  const multiTexts: string[] = [];
+  multiRpc.onNotification("session/update", (p) => {
+    multiTexts.push(String((p as { text?: string }).text ?? ""));
+  });
+  multiIn.write(
+    `${JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { text: "a" } })}\r\n` +
+      `${JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { text: "b" } })}\n` +
+      `{"jsonrpc":"2.0","method":"session/update","params":{"text":"c`,
+  );
+  multiIn.write(`"}}\n`);
+  assert.deepEqual(multiTexts, ["a", "b", "c"]);
+  multiRpc.close();
   utf8Rpc.close();
 
   // Close rejects in-flight requests

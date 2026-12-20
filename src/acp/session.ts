@@ -209,7 +209,10 @@ export function isInternalPiMcpToolCall(
         : typeof input?.path === "string"
           ? input.path
           : toolCall.locations?.[0]?.path;
-    if (filePath && new RegExp(`[/\\\\]mcp[/\\\\]${bridgeServerName}[/\\\\]`, "i").test(filePath)) {
+    if (
+      filePath &&
+      filePath.replace(/\\/g, "/").toLowerCase().includes(`/mcp/${bridgeServerName.toLowerCase()}/`)
+    ) {
       return true;
     }
   }
@@ -494,7 +497,10 @@ export class AcpSessionManager {
         setAllowedTools: (sessionId: string, tools: ReadonlySet<string> | undefined) => void;
       }
     | undefined {
-    if (!this.client?.isAlive) return undefined;
+    // Only share the primary client when `agy acp` still enforces client-side
+    // `session/request_permission` callbacks; otherwise scoped tasks must use
+    // an isolated least-privilege client.
+    if (!this.client?.isAlive || this.client.dangerouslySkipPermissions) return undefined;
     return {
       client: this.client,
       setAllowedTools: (sessionId, tools) => {

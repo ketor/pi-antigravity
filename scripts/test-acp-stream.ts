@@ -11,6 +11,7 @@ import {
   filterPiToolsForAcpBridge,
   formatCompactPiToolSignatures,
   isInternalPiMcpToolCall,
+  PiMcpToolBridge,
   runScopedAcpTask,
   setSharedAcpTaskClientProvider,
   shutdownScopedAcpHelper,
@@ -1189,7 +1190,12 @@ process.stdin.on("data", (chunk) => {
         },
       });
     } else if (msg.method === "session/set_config_option" || msg.method === "session/close") {
-      log({ method: msg.method, sessionId: msg.params?.sessionId });
+      log({
+        method: msg.method,
+        sessionId: msg.params?.sessionId,
+        configId: msg.params?.configId,
+        value: msg.params?.value,
+      });
       send({ jsonrpc: "2.0", id: msg.id, result: {} });
     } else if (msg.method === "session/prompt") {
       const sid = msg.params.sessionId;
@@ -1241,7 +1247,7 @@ process.stdin.on("data", (chunk) => {
       .trim()
       .split("\n")
       .filter(Boolean)
-      .map((l) => JSON.parse(l) as { method: string; sessionId?: string });
+      .map((l) => JSON.parse(l) as { method: string; sessionId?: string; configId?: string; value?: string });
 
   try {
     // Concurrent prewarm calls single-flight to one initialize + one session/list, zero session/new
@@ -1284,6 +1290,96 @@ process.stdin.on("data", (chunk) => {
     });
     assert.equal(deniedRes.text, "perm=cancelled");
 
+    // Second scoped task with the same thinking level skips redundant thought_level RPC
+    const thoughtSetsBefore = readPrewarmEvents().filter(
+      (e) => e.method === "session/set_config_option" && e.configId === "thought_level",
+    );
+    assert.equal(thoughtSetsBefore.length, 1);
+    assert.equal(thoughtSetsBefore[0]?.value, "low");
+
+    const highRes = await runScopedAcpTask({
+      prompt: "run high search",
+      cwd: prewarmDir,
+      allowedTools: new Set(["search_web"]),
+      thinking: true,
+    });
+    assert.equal(highRes.text, "perm=allow_once");
+    const thoughtSetsAfter = readPrewarmEvents().filter(
+      (e) => e.method === "session/set_config_option" && e.configId === "thought_level",
+    );
+    assert.equal(thoughtSetsAfter.length, 2);
+    assert.equal(thoughtSetsAfter[1]?.value, "high");
+
+    // Ephemeral side-session defaults to `low` thinking even when primary UI is `high`,
+    // while explicit `options.reasoning` is still respected.
+    prewarmManager.ui.setContext({
+      cwd: prewarmDir,
+      hasUI: false,
+      thinkingLevel: "high",
+      ui: {
+        setStatus() {},
+        setWidget() {},
+        notify() {},
+        async select() {
+          return undefined;
+        },
+        async confirm() {
+          return false;
+        },
+      },
+    } as unknown as ExtensionContext);
+    prewarmManager.setPrimaryPiSessionId("pi-main-pw");
+    const sideDefaultRes = await streamAntigravityAcp(
+      mockModel,
+      { messages: [{ role: "user", content: "side title", timestamp: 1 }] },
+      { sessionId: "pi-main-pw:side:title", parentSessionId: "pi-main-pw" },
+      prewarmManager,
+    ).result();
+    assert.equal(sideDefaultRes.stopReason, "stop");
+    const sideEvents = readPrewarmEvents();
+    const sidePromptEvent = [...sideEvents]
+      .reverse()
+      .find((e) => e.method === "session/prompt" && e.sessionId);
+    assert.ok(sidePromptEvent?.sessionId);
+    const sideThoughtSet = sideEvents.find(
+      (e) =>
+        e.method === "session/set_config_option" &&
+        e.sessionId === sidePromptEvent.sessionId &&
+        e.configId === "thought_level",
+    );
+    assert.equal(
+      sideThoughtSet?.value,
+      "low",
+      "side-channel requests without explicit reasoning must default to low thinking",
+    );
+
+    const sideExplicitRes = await streamAntigravityAcp(
+      mockModel,
+      { messages: [{ role: "user", content: "side explicit", timestamp: 2 }] },
+      {
+        sessionId: "pi-main-pw:side:explicit",
+        parentSessionId: "pi-main-pw",
+        reasoning: "high" as never,
+      },
+      prewarmManager,
+    ).result();
+    assert.equal(sideExplicitRes.stopReason, "stop");
+    const sideExplicitEvents = readPrewarmEvents();
+    const sideExplicitPrompt = [...sideExplicitEvents]
+      .reverse()
+      .find((e) => e.method === "session/prompt" && e.sessionId);
+    assert.ok(sideExplicitPrompt?.sessionId);
+    assert.equal(
+      sideExplicitEvents.filter(
+        (e) =>
+          e.method === "session/set_config_option" &&
+          e.sessionId === sideExplicitPrompt.sessionId &&
+          e.configId === "thought_level",
+      ).length,
+      0,
+      "side-channel request with explicit reasoning=high matches server default high without downgrading",
+    );
+
     // Shutting down the helper closes its session without killing the borrowed primary AcpClient
     await shutdownScopedAcpHelper();
     assert.equal(prewarmManager.getSnapshot().alive, true);
@@ -1297,6 +1393,67 @@ process.stdin.on("data", (chunk) => {
     await shutdownScopedAcpHelper();
     await prewarmManager.shutdown();
     rmSync(prewarmDir, { recursive: true, force: true });
+  }
+}
+
+// 9. PiMcpToolBridge HTTP timeouts, regex-free internal path match, and autoApprove isolation
+{
+  const bridge = new PiMcpToolBridge("pi");
+  try {
+    await bridge.start();
+    const internalServer = (
+      bridge as unknown as {
+        server?: { requestTimeout: number; keepAliveTimeout: number; headersTimeout: number };
+      }
+    ).server;
+    assert.ok(internalServer, "bridge server should exist after start()");
+    assert.equal(internalServer.requestTimeout, 0, "requestTimeout must not kill 10m Pi tools at 5m");
+    assert.ok(
+      internalServer.keepAliveTimeout >= 60_000,
+      "keepAliveTimeout should cover inter-turn LLM latency",
+    );
+    assert.ok(
+      internalServer.headersTimeout > internalServer.keepAliveTimeout,
+      "headersTimeout must exceed keepAliveTimeout",
+    );
+  } finally {
+    await bridge.stop();
+  }
+
+  assert.equal(
+    isInternalPiMcpToolCall(
+      { name: "read_file", args: { Path: "C:\\Users\\dev\\.gemini\\MCP\\PI.TEST\\read.json" } },
+      "pi.test",
+    ),
+    true,
+  );
+  assert.equal(
+    isInternalPiMcpToolCall(
+      { name: "read_file", args: { Path: "/tmp/mcp/pixtest/read.json" } },
+      "pi.test",
+    ),
+    false,
+  );
+
+  const autoApproveDir = mkdtempSync(join(tmpdir(), "acp-auto-approve-"));
+  const autoApproveManager = new AcpSessionManager({
+    clientOptions: {
+      binary: process.execPath,
+      args: ["-e", MOCK_ACP_SERVER],
+      dangerouslySkipPermissions: true,
+    },
+  });
+  try {
+    await autoApproveManager.ensureSession({ cwd: autoApproveDir });
+    assert.equal(autoApproveManager.getSnapshot().alive, true);
+    assert.equal(
+      autoApproveManager.getAliveClientForScopedTask(),
+      undefined,
+      "dangerouslySkipPermissions primary client must not be shared with least-privilege scoped tasks",
+    );
+  } finally {
+    await autoApproveManager.shutdown();
+    rmSync(autoApproveDir, { recursive: true, force: true });
   }
 }
 

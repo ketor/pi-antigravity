@@ -307,14 +307,18 @@ export class AcpRpcConnection {
 
   private readonly handleData = (chunk: Buffer | string): void => {
     this.buffer += typeof chunk === "string" ? chunk : this.decoder.write(chunk);
-    let newlineIndex = this.buffer.indexOf("\n");
+    let start = 0;
+    let newlineIndex = this.buffer.indexOf("\n", start);
     while (newlineIndex !== -1) {
-      const line = this.buffer.slice(0, newlineIndex).replace(/\r$/, "");
-      this.buffer = this.buffer.slice(newlineIndex + 1);
+      const line = this.buffer.slice(start, newlineIndex).replace(/\r$/, "");
+      start = newlineIndex + 1;
       if (line.trim()) {
         this.processLine(line);
       }
-      newlineIndex = this.buffer.indexOf("\n");
+      newlineIndex = this.buffer.indexOf("\n", start);
+    }
+    if (start > 0) {
+      this.buffer = this.buffer.slice(start);
     }
   };
 
