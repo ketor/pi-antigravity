@@ -78,11 +78,18 @@ function emitCommandOutput(
   else console.log(text);
 }
 
-function findPersistedAcpSessionId(ctx: ExtensionContext): string | undefined {
+export function findPersistedAcpSessionId(ctx: ExtensionContext): string | undefined {
   const entries =
-    typeof ctx.sessionManager?.getEntries === "function" ? ctx.sessionManager.getEntries() : [];
+    typeof ctx.sessionManager?.getBranch === "function"
+      ? ctx.sessionManager.getBranch()
+      : typeof ctx.sessionManager?.getEntries === "function"
+        ? ctx.sessionManager.getEntries()
+        : [];
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i] as { type?: string; customType?: string; data?: unknown };
+    // Never resume an ACP session recorded prior to a host compaction; doing so
+    // appends the compacted summary onto the uncompacted remote ACP history.
+    if (entry.type === "compaction") return undefined;
     if (entry.type !== "custom" || entry.customType !== ACP_SESSION_ENTRY_TYPE) continue;
     if (!isRecord(entry.data)) continue;
     const sessionId = typeof entry.data.sessionId === "string" ? entry.data.sessionId : undefined;
@@ -254,6 +261,25 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.on("session_tree", async () => {
+    persistedAcpSessionId = undefined;
+    await acpManager.resetSession();
+  });
+
+  pi.on("session_before_compact", (event, ctx) => {
+    acpManager.ui.setContext(ctx);
+    if (ctx.model?.provider !== PROVIDER_ID) return;
+    // `agy acp` manages its own automatic compaction; veto automatic host
+    // compaction when the host marks the trigger as non-manual, while still
+    // permitting explicit `/compact`.
+    const reason = (event as { reason?: string }).reason;
+    if (reason === "threshold" || reason === "overflow") {
+      return { cancel: true };
+    }
+    return undefined;
+  });
+
+  pi.on("session_compact", async (_event, ctx) => {
+    acpManager.ui.setContext(ctx);
     persistedAcpSessionId = undefined;
     await acpManager.resetSession();
   });

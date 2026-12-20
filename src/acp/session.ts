@@ -74,6 +74,7 @@ export type ActiveAcpTurnSink = {
       thoughtTokens?: number;
       totalTokens?: number;
     };
+    contextTokens?: number;
   }) => void;
   onPromptError: (error: Error, aborted: boolean) => void;
 };

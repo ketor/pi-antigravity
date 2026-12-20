@@ -3,7 +3,7 @@ import { ACP_AUTH_SENTINEL } from "../src/acp/index.js";
 import registerImage from "../src/features/generate-image.js";
 import registerSearch from "../src/features/google-search.js";
 import registerFetch from "../src/features/read-url-content.js";
-import register from "../src/index.js";
+import register, { findPersistedAcpSessionId } from "../src/index.js";
 
 type RegisteredConfig = {
   apiKey?: string;
@@ -20,14 +20,16 @@ let onStart:
       ctx: { hasUI: boolean; modelRegistry: { refresh: () => Promise<void> } },
     ) => Promise<void>)
   | undefined;
+const eventHandlers = new Map<string, (...args: unknown[]) => unknown>();
 
 const pi = new Proxy(
   {},
   {
     get(_target, prop) {
       if (prop === "on") {
-        return (event: string, handler: typeof onStart) => {
-          if (event === "session_start") onStart = handler;
+        return (event: string, handler: (...args: unknown[]) => unknown) => {
+          eventHandlers.set(event, handler);
+          if (event === "session_start") onStart = handler as typeof onStart;
         };
       }
       if (prop === "registerProvider") {
@@ -124,3 +126,74 @@ try {
 console.log(
   "provider registration: background interactive refresh and awaited headless refresh passed",
 );
+
+// Compaction lifecycle hooks and persisted session lookup
+const onBeforeCompact = eventHandlers.get("session_before_compact");
+const onCompact = eventHandlers.get("session_compact");
+assert.ok(onBeforeCompact, "session_before_compact handler registered");
+assert.ok(onCompact, "session_compact handler registered");
+
+const agyCtx = { model: { provider: "antigravity" } };
+const otherCtx = { model: { provider: "openai" } };
+assert.deepEqual(
+  onBeforeCompact({ reason: "threshold" }, agyCtx),
+  { cancel: true },
+  "threshold auto-compaction is vetoed for antigravity (agy auto-compacts natively)",
+);
+assert.deepEqual(
+  onBeforeCompact({ reason: "overflow" }, agyCtx),
+  { cancel: true },
+  "overflow auto-compaction is vetoed for antigravity",
+);
+assert.equal(
+  onBeforeCompact({ reason: "manual" }, agyCtx),
+  undefined,
+  "manual /compact is not vetoed",
+);
+assert.equal(
+  onBeforeCompact({}, agyCtx),
+  undefined,
+  "hosts without reason metadata (e.g. OMP) are not blindly blocked from manual /compact",
+);
+assert.equal(
+  onBeforeCompact({ reason: "threshold" }, otherCtx),
+  undefined,
+  "non-antigravity providers are unaffected by session_before_compact",
+);
+
+await onCompact({}, agyCtx);
+
+// findPersistedAcpSessionId stops at compaction entries so restarts never resurrect stale ACP history.
+type SessionLookupArg = Parameters<typeof findPersistedAcpSessionId>[0];
+const makeLookupCtx = (entries: unknown[], cwd = "/ws"): SessionLookupArg =>
+  ({
+    cwd,
+    sessionManager: {
+      getBranch: () => entries,
+      getEntries: () => entries,
+    },
+  }) as unknown as SessionLookupArg;
+
+assert.equal(
+  findPersistedAcpSessionId(
+    makeLookupCtx([
+      { type: "custom", customType: "antigravity-acp-session", data: { sessionId: "s-old", cwd: "/ws" } },
+      { type: "compaction", summary: "compacted" },
+    ]),
+  ),
+  undefined,
+  "compaction entry invalidates earlier persisted ACP session ids",
+);
+assert.equal(
+  findPersistedAcpSessionId(
+    makeLookupCtx([
+      { type: "custom", customType: "antigravity-acp-session", data: { sessionId: "s-old", cwd: "/ws" } },
+      { type: "compaction", summary: "compacted" },
+      { type: "custom", customType: "antigravity-acp-session", data: { sessionId: "s-new", cwd: "/ws" } },
+    ]),
+  ),
+  "s-new",
+  "ACP session recorded after compaction is still resumable",
+);
+
+console.log("provider registration: compaction hooks and session persistence boundary passed");

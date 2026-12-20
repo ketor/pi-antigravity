@@ -429,6 +429,10 @@ process.stdin.on("data", (chunk) => {
           jsonrpc: "2.0", method: "session/update",
           params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Need to read package.json via Pi tool." } } },
         });
+        send({
+          jsonrpc: "2.0", method: "session/update",
+          params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 50000, size: 1048576 } },
+        });
         const callRes = await callPiMcp("tools/call", { name: "read", arguments: { path: "package.json" } }, 2);
         const toolText = callRes.result?.content?.[0]?.text || "";
         send({
@@ -440,8 +444,21 @@ process.stdin.on("data", (chunk) => {
           params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hasRead=" + hasRead + ";content=" + toolText } } },
         });
         send({
+          jsonrpc: "2.0", method: "session/update",
+          params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 62000, size: 1048576 } },
+        });
+        send({
           jsonrpc: "2.0", id: msg.id,
-          result: { stopReason: "end_turn", usage: { inputTokens: 50, outputTokens: 20, thoughtTokens: 15, totalTokens: 85 } },
+          result: {
+            stopReason: "end_turn",
+            usage: {
+              inputTokens: 80000,
+              outputTokens: 2000,
+              thoughtTokens: 1000,
+              cachedReadTokens: 1200000,
+              totalTokens: 1283000,
+            },
+          },
         });
       })().catch((err) => {
         send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: String(err) } });
@@ -533,6 +550,16 @@ try {
   assert.ok(finalText && finalText.type === "text");
   assert.equal(finalText.text, 'hasRead=true;content={"version":"0.16.0"}');
   assert.equal(bridgeManager.getSnapshot().piToolsBridged, 1);
+  assert.equal(
+    turn2Res.usage.totalTokens,
+    1283000,
+    "turn-cumulative billing totals are preserved",
+  );
+  assert.equal(
+    (turn2Res.usage as { contextTokens?: number }).contextTokens,
+    62000,
+    "latest ACP usage_update.used is reported as contextTokens instead of cumulative multi-step tokens",
+  );
 } finally {
   await bridgeManager.shutdown();
 }
@@ -919,6 +946,126 @@ try {
 } finally {
   await sideManager.shutdown();
   rmSync(sideLogDir, { recursive: true, force: true });
+}
+
+// 7. History shrink / compaction must open a fresh ACP session instead of resuming
+//    a stale persisted resumeSessionId (preventing reverse compaction).
+const SHRINK_ACP_SERVER = `
+const fs = require("node:fs");
+const logPath = process.env.ACP_SHRINK_LOG;
+const log = (entry) => { if (logPath) fs.appendFileSync(logPath, JSON.stringify(entry) + "\\n"); };
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+let seq = 0;
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  const lines = buf.split("\\n");
+  buf = lines.pop() || "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+      });
+    } else if (msg.method === "session/new") {
+      seq += 1;
+      const sid = "shrink-s" + seq;
+      log({ method: "session/new", sessionId: sid });
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid, configOptions: [] } });
+    } else if (msg.method === "session/load") {
+      log({ method: "session/load", sessionId: msg.params.sessionId });
+      send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [] } });
+    } else if (msg.method === "session/close" || msg.method === "session/set_model") {
+      log({ method: msg.method, sessionId: msg.params?.sessionId });
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "session/prompt") {
+      const sid = msg.params.sessionId;
+      log({ method: "session/prompt", sessionId: sid });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 12345, size: 1048576 } },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok:" + sid } } },
+      });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn", usage: { inputTokens: 12000, outputTokens: 345, totalTokens: 12345 } },
+      });
+    }
+  }
+});
+`;
+
+const shrinkLogDir = mkdtempSync(join(tmpdir(), "acp-shrink-test-"));
+const shrinkLogFile = join(shrinkLogDir, "events.jsonl");
+const shrinkManager = new AcpSessionManager({
+  clientOptions: {
+    binary: process.execPath,
+    args: ["-e", SHRINK_ACP_SERVER],
+    env: { ...process.env, ACP_SHRINK_LOG: shrinkLogFile },
+  },
+});
+try {
+  const s1 = await streamAntigravityAcp(
+    mockModel,
+    { messages: [{ role: "user", content: "turn 1", timestamp: 1 }] },
+    undefined,
+    shrinkManager,
+  ).result();
+  assert.equal(s1.stopReason, "stop");
+  assert.equal(shrinkManager.getSnapshot().sessionId, "shrink-s1");
+  assert.equal((s1.usage as { contextTokens?: number }).contextTokens, 12345);
+
+  const s2 = await streamAntigravityAcp(
+    mockModel,
+    {
+      messages: [
+        { role: "user", content: "turn 1", timestamp: 1 },
+        s1,
+        { role: "user", content: "turn 2", timestamp: 2 },
+      ],
+    },
+    undefined,
+    shrinkManager,
+    { resumeSessionId: "shrink-s1" },
+  ).result();
+  assert.equal(s2.stopReason, "stop");
+  assert.equal(shrinkManager.getSnapshot().sessionId, "shrink-s1");
+
+  // Simulate host compaction shrinking history back to 1 user turn while a stale
+  // resumeSessionId is still passed in: must NOT call session/load on shrink-s1.
+  const s3 = await streamAntigravityAcp(
+    mockModel,
+    { messages: [{ role: "user", content: "compacted summary", timestamp: 3 }] },
+    undefined,
+    shrinkManager,
+    { resumeSessionId: "shrink-s1" },
+  ).result();
+  assert.equal(s3.stopReason, "stop");
+  assert.equal(
+    shrinkManager.getSnapshot().sessionId,
+    "shrink-s2",
+    "history shrink must open a fresh ACP session instead of resuming shrink-s1",
+  );
+  const shrinkEvents = readFileSync(shrinkLogFile, "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l) as { method: string; sessionId?: string });
+  assert.ok(
+    !shrinkEvents.some((e) => e.method === "session/load"),
+    "history shrink must not call session/load on stale resumeSessionId",
+  );
+} finally {
+  await shrinkManager.shutdown();
+  rmSync(shrinkLogDir, { recursive: true, force: true });
 }
 
 console.log("acp stream, ui bridge & Pi MCP tool loop tests: passed");

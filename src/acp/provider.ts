@@ -201,26 +201,46 @@ function mapStopReason(stopReason: string | undefined): AssistantMessage["stopRe
   }
 }
 
+type AcpAssistantUsage = AssistantMessage["usage"] & {
+  contextTokens?: number;
+};
+
 function applyAcpUsage(
   output: AssistantMessage,
   model: Model<Api>,
   usage: AcpPromptUsage | undefined,
+  contextTokens?: number,
 ): void {
-  if (!usage) return;
+  const validContextTokens =
+    typeof contextTokens === "number" && Number.isFinite(contextTokens) && contextTokens >= 0
+      ? contextTokens
+      : undefined;
+  if (!usage) {
+    if (validContextTokens !== undefined) {
+      const nextUsage: AcpAssistantUsage = {
+        ...output.usage,
+        contextTokens: validContextTokens,
+      };
+      output.usage = nextUsage;
+    }
+    return;
+  }
   const input = usage.inputTokens ?? 0;
   const outputTokens = (usage.outputTokens ?? 0) + (usage.thoughtTokens ?? 0);
   const cacheRead = usage.cachedReadTokens ?? 0;
   const cacheWrite = usage.cachedWriteTokens ?? 0;
   const totalTokens = usage.totalTokens ?? input + outputTokens + cacheRead + cacheWrite;
 
-  output.usage = {
+  const nextUsage: AcpAssistantUsage = {
     input,
     output: outputTokens,
     cacheRead,
     cacheWrite,
     totalTokens,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    ...(validContextTokens !== undefined ? { contextTokens: validContextTokens } : {}),
   };
+  output.usage = nextUsage;
   calculateCost(model, output.usage);
 }
 
@@ -409,13 +429,13 @@ export function streamAntigravityAcp(
       };
 
       const finishWithDone = (
-        result: { stopReason?: string; usage?: AcpPromptUsage },
+        result: { stopReason?: string; usage?: AcpPromptUsage; contextTokens?: number },
         userTurnCount: number,
       ) => {
         if (streamFinished) return;
         streamFinished = true;
         closeActiveBlock();
-        applyAcpUsage(output, model, result.usage);
+        applyAcpUsage(output, model, result.usage, result.contextTokens);
         output.stopReason = mapStopReason(result.stopReason);
         if (!ephemeral) {
           manager.markTurnSynced(userTurnCount);
@@ -506,6 +526,7 @@ export function streamAntigravityAcp(
             resolveTurnWait = resolve;
           });
 
+          let ephemeralContextTokens: number | undefined;
           ephemeralUnsubscribe = manager.onSessionUpdate((notification) => {
             if (notification.sessionId !== sessionId) return;
             const update: AcpSessionUpdate = notification.update;
@@ -521,6 +542,13 @@ export function streamAntigravityAcp(
                   ? sanitizeText(update.content.text)
                   : "";
               appendText(text);
+            } else if (
+              update.sessionUpdate === "usage_update" &&
+              typeof update.used === "number" &&
+              Number.isFinite(update.used) &&
+              update.used >= 0
+            ) {
+              ephemeralContextTokens = update.used;
             }
           });
 
@@ -542,7 +570,14 @@ export function streamAntigravityAcp(
           promptSent = true;
           void session.client
             .prompt({ sessionId, prompt: promptBlocks })
-            .then((result) => finishWithDone(result, userTurnCount))
+            .then((result) =>
+              finishWithDone(
+                ephemeralContextTokens !== undefined
+                  ? { ...result, contextTokens: ephemeralContextTokens }
+                  : result,
+                userTurnCount,
+              ),
+            )
             .catch((err: unknown) => {
               const error = err instanceof Error ? err : new Error(String(err));
               const aborted =
@@ -639,8 +674,11 @@ export function streamAntigravityAcp(
           throw new Error("Antigravity ACP requires a user message to send.");
         }
 
-        // If history shrank or branched relative to what ACP has seen, reset ACP session.
-        if (manager.syncedTurnCount > 0 && userTurnCount <= manager.syncedTurnCount) {
+        // If history shrank or branched relative to what ACP has seen, reset ACP session
+        // and do not resume a stale persisted session id.
+        const historyShrank =
+          manager.syncedTurnCount > 0 && userTurnCount <= manager.syncedTurnCount;
+        if (historyShrank) {
           await manager.resetSession();
         }
 
@@ -651,7 +689,7 @@ export function streamAntigravityAcp(
         const piTools = extractPiTools(context);
         const ensured = await manager.ensureSession({
           cwd: extra?.cwd,
-          resumeSessionId: extra?.resumeSessionId,
+          resumeSessionId: historyShrank ? undefined : extra?.resumeSessionId,
           piTools,
           signal: options?.signal,
         });
@@ -683,7 +721,9 @@ export function streamAntigravityAcp(
         let currentSink: ActiveAcpTurnSink | undefined;
         let queuedCalls: IncomingPiToolCall[] = [];
         let batchQueued = false;
-        let completedResult: { stopReason?: string; usage?: AcpPromptUsage } | undefined;
+        let completedResult:
+          { stopReason?: string; usage?: AcpPromptUsage; contextTokens?: number } | undefined;
+        let latestContextTokens: number | undefined;
         let completedError: { error: Error; aborted: boolean } | undefined;
         let cancelled = false;
         let cleanedUp = false;
@@ -796,6 +836,16 @@ export function streamAntigravityAcp(
               }
               break;
             }
+            case "usage_update": {
+              if (
+                typeof update.used === "number" &&
+                Number.isFinite(update.used) &&
+                update.used >= 0
+              ) {
+                latestContextTokens = update.used;
+              }
+              break;
+            }
             default:
               break;
           }
@@ -844,11 +894,15 @@ export function streamAntigravityAcp(
         void client
           .prompt({ sessionId, prompt: promptBlocks })
           .then((result) => {
+            const doneResult =
+              latestContextTokens !== undefined
+                ? { ...result, contextTokens: latestContextTokens }
+                : result;
             cleanupTurn();
             if (currentSink) {
-              currentSink.onPromptDone(result);
+              currentSink.onPromptDone(doneResult);
             } else {
-              completedResult = result;
+              completedResult = doneResult;
             }
           })
           .catch((err: unknown) => {
