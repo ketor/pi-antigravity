@@ -47,10 +47,11 @@ type WarmHelperState = {
   currentThoughtLevel?: string;
   activeAllowedTools: ReadonlySet<string>;
   idleTimer?: ReturnType<typeof setTimeout>;
-  lock: Promise<void>;
 };
 
 let warmHelper: WarmHelperState | undefined;
+let helperQueueLock: Promise<void> = Promise.resolve();
+let helperGeneration = 0;
 let sharedTaskClientProvider: SharedAcpTaskClientProvider | undefined;
 
 /**
@@ -79,6 +80,7 @@ function resetHelperIdleTimer(state: WarmHelperState): void {
  * `/antigravity.image`, and non-Antigravity `google_search` / `generate_image` calls.
  */
 export async function shutdownScopedAcpHelper(): Promise<void> {
+  helperGeneration++;
   const current = warmHelper;
   warmHelper = undefined;
   if (!current) return;
@@ -142,21 +144,19 @@ export async function runScopedAcpTask(options: AcpTaskOptions): Promise<AcpTask
   }
 
   const key = `${options.binary ?? "default"}::${cwd}`;
-  const prevLock = warmHelper?.lock ?? Promise.resolve();
+  const prevLock = helperQueueLock;
   let releaseLock!: () => void;
-  const nextLock = new Promise<void>((resolve) => {
+  helperQueueLock = new Promise<void>((resolve) => {
     releaseLock = resolve;
   });
 
-  if (warmHelper) {
-    warmHelper.lock = prevLock.then(() => nextLock);
-  }
-
   await prevLock;
+  let runGeneration = helperGeneration;
   try {
     if (warmHelper && (warmHelper.key !== key || !warmHelper.client.isAlive)) {
       await shutdownScopedAcpHelper();
     }
+    runGeneration = helperGeneration;
 
     if (!warmHelper) {
       const shared = !options.binary ? sharedTaskClientProvider?.() : undefined;
@@ -169,44 +169,60 @@ export async function runScopedAcpTask(options: AcpTaskOptions): Promise<AcpTask
         setAllowedTools: shared?.setAllowedTools,
         sessionId: "",
         activeAllowedTools: options.allowedTools,
-        lock: nextLock,
       };
-      if (ownsClient) {
-        client.setPermissionHandler((params) => {
-          const toolName = normalizeToolName(params);
-          if (state.activeAllowedTools.has(toolName)) {
-            return pickAllowOption(params);
-          }
-          return { outcome: { outcome: "cancelled" } };
-        });
-        await client.start(options.signal);
-      }
-      const created = await client.newSession({ cwd, mcpServers: [] }, options.signal);
-      state.sessionId = created.sessionId;
-      state.configOptions = created.configOptions;
-      state.setAllowedTools?.(state.sessionId, state.activeAllowedTools);
-
-      const modelOpt = created.configOptions?.find(
-        (o) => o.id === "model" || o.category === "model",
-      );
-      if (modelOpt?.options?.some((o) => o.value === PREFERRED_TASK_MODEL)) {
-        try {
-          const modelRes = await client.setConfigOption(
-            state.sessionId,
-            modelOpt.id,
-            PREFERRED_TASK_MODEL,
-            options.signal,
-          );
-          if (modelRes.configOptions?.length) {
-            state.configOptions = modelRes.configOptions;
-          }
-        } catch {
-          // Keep default model if switching fails.
+      try {
+        if (ownsClient) {
+          client.setPermissionHandler((params) => {
+            const toolName = normalizeToolName(params);
+            if (state.activeAllowedTools.has(toolName)) {
+              return pickAllowOption(params);
+            }
+            return { outcome: { outcome: "cancelled" } };
+          });
+          await client.start(options.signal);
         }
+        const created = await client.newSession({ cwd, mcpServers: [] }, options.signal);
+        state.sessionId = created.sessionId;
+        state.configOptions = created.configOptions;
+        state.setAllowedTools?.(state.sessionId, state.activeAllowedTools);
+
+        const modelOpt = created.configOptions?.find(
+          (o) => o.id === "model" || o.category === "model",
+        );
+        if (
+          modelOpt &&
+          modelOpt.currentValue !== PREFERRED_TASK_MODEL &&
+          modelOpt.options?.some((o) => o.value === PREFERRED_TASK_MODEL)
+        ) {
+          try {
+            const modelRes = await client.setConfigOption(
+              state.sessionId,
+              modelOpt.id,
+              PREFERRED_TASK_MODEL,
+              options.signal,
+            );
+            if (modelRes.configOptions?.length) {
+              state.configOptions = modelRes.configOptions;
+            }
+          } catch {
+            // Keep default model if switching fails.
+          }
+        }
+        state.currentThoughtLevel = state.configOptions?.find(
+          (o) => o.id === "thought_level" || o.category === "thought_level",
+        )?.currentValue;
+      } catch (initError) {
+        if (state.sessionId) {
+          state.setAllowedTools?.(state.sessionId, undefined);
+          if (client.isAlive) {
+            await client.closeSession(state.sessionId);
+          }
+        }
+        if (ownsClient) {
+          await client.stop();
+        }
+        throw initError;
       }
-      state.currentThoughtLevel = state.configOptions?.find(
-        (o) => o.id === "thought_level" || o.category === "thought_level",
-      )?.currentValue;
       warmHelper = state;
     }
 
@@ -246,7 +262,13 @@ export async function runScopedAcpTask(options: AcpTaskOptions): Promise<AcpTask
     }
     throw error;
   } finally {
-    if (warmHelper) resetHelperIdleTimer(warmHelper);
+    if (warmHelper) {
+      if (helperGeneration === runGeneration) {
+        resetHelperIdleTimer(warmHelper);
+      } else {
+        await shutdownScopedAcpHelper();
+      }
+    }
     releaseLock();
   }
 }
@@ -272,20 +294,37 @@ async function runIsolatedAcpTask(options: AcpTaskOptions, cwd: string): Promise
     const created = await client.newSession({ cwd, mcpServers: [] }, options.signal);
     sessionId = created.sessionId;
 
-    const modelOpt = created.configOptions?.find((o) => o.id === "model" || o.category === "model");
-    if (modelOpt?.options?.some((o) => o.value === PREFERRED_TASK_MODEL)) {
+    let configOptions = created.configOptions;
+    const modelOpt = configOptions?.find((o) => o.id === "model" || o.category === "model");
+    if (
+      modelOpt &&
+      modelOpt.currentValue !== PREFERRED_TASK_MODEL &&
+      modelOpt.options?.some((o) => o.value === PREFERRED_TASK_MODEL)
+    ) {
       try {
-        await client.setConfigOption(sessionId, modelOpt.id, PREFERRED_TASK_MODEL, options.signal);
+        const modelRes = await client.setConfigOption(
+          sessionId,
+          modelOpt.id,
+          PREFERRED_TASK_MODEL,
+          options.signal,
+        );
+        if (modelRes.configOptions?.length) {
+          configOptions = modelRes.configOptions;
+        }
       } catch {
         // Keep default model if switching fails.
       }
     }
 
-    const thoughtOpt = created.configOptions?.find(
+    const thoughtOpt = configOptions?.find(
       (o) => o.id === "thought_level" || o.category === "thought_level",
     );
     const targetLevel = options.thinking ? "high" : "low";
-    if (thoughtOpt?.options?.some((o) => o.value === targetLevel)) {
+    if (
+      thoughtOpt &&
+      thoughtOpt.currentValue !== targetLevel &&
+      thoughtOpt.options?.some((o) => o.value === targetLevel)
+    ) {
       try {
         await client.setConfigOption(sessionId, thoughtOpt.id, targetLevel, options.signal);
       } catch {

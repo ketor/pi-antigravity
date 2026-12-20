@@ -75,6 +75,7 @@ export class PiMcpToolBridge {
   private readonly token: string;
   private server?: Server;
   private port?: number;
+  private startPromise?: Promise<string>;
   private tools: Tool[] = [];
   private callHandler?: PiToolCallHandler;
   private nextCallSeq = 1;
@@ -124,34 +125,46 @@ export class PiMcpToolBridge {
     if (this.server && this.port !== undefined) {
       return `http://127.0.0.1:${this.port}/mcp`;
     }
-
-    const server = createServer((req, res) => {
-      void this.handleHttpRequest(req, res);
-    });
-    // Long-running Pi tools (up to DEFAULT_TOOL_CALL_TIMEOUT_MS = 10 min) exceed
-    // Node/Bun's default 5-minute requestTimeout, and default 5s keepAliveTimeout
-    // drops loopback connections between LLM turns.
-    server.requestTimeout = 0;
-    server.keepAliveTimeout = MCP_BRIDGE_KEEP_ALIVE_TIMEOUT_MS;
-    server.headersTimeout = MCP_BRIDGE_HEADERS_TIMEOUT_MS;
-
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => {
-        server.off("error", reject);
-        resolve();
-      });
-    });
-
-    const address = server.address();
-    if (!address || typeof address === "string") {
-      server.close();
-      throw new Error("Failed to bind loopback port for Pi MCP tool bridge");
+    if (this.startPromise) {
+      return this.startPromise;
     }
 
-    this.server = server;
-    this.port = address.port;
-    return `http://127.0.0.1:${this.port}/mcp`;
+    const startPromise = (async () => {
+      const server = createServer((req, res) => {
+        void this.handleHttpRequest(req, res);
+      });
+      // Long-running Pi tools (up to DEFAULT_TOOL_CALL_TIMEOUT_MS = 10 min) exceed
+      // Node/Bun's default 5-minute requestTimeout, and default 5s keepAliveTimeout
+      // drops loopback connections between LLM turns.
+      server.requestTimeout = 0;
+      server.keepAliveTimeout = MCP_BRIDGE_KEEP_ALIVE_TIMEOUT_MS;
+      server.headersTimeout = MCP_BRIDGE_HEADERS_TIMEOUT_MS;
+
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", () => {
+          server.off("error", reject);
+          resolve();
+        });
+      });
+
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        server.close();
+        throw new Error("Failed to bind loopback port for Pi MCP tool bridge");
+      }
+
+      this.server = server;
+      this.port = address.port;
+      return `http://127.0.0.1:${this.port}/mcp`;
+    })().finally(() => {
+      if (this.startPromise === startPromise) {
+        this.startPromise = undefined;
+      }
+    });
+
+    this.startPromise = startPromise;
+    return startPromise;
   }
 
   /**
@@ -165,6 +178,9 @@ export class PiMcpToolBridge {
   }
 
   async stop(): Promise<void> {
+    if (this.startPromise) {
+      await this.startPromise.catch(() => {});
+    }
     this.rejectAllPending(new Error("Pi MCP tool bridge stopped"));
     const server = this.server;
     this.server = undefined;
@@ -172,6 +188,8 @@ export class PiMcpToolBridge {
     if (!server) return;
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
     });
   }
 
@@ -306,8 +324,20 @@ export class PiMcpToolBridge {
       const callId = `pi_acp_call_${this.nextCallSeq++}`;
       try {
         const result = await new Promise<McpToolCallResult>((resolve, reject) => {
-          const timer = setTimeout(() => {
+          const cleanup = () => {
+            clearTimeout(timer);
+            res.off("close", onResponseClose);
             this.pendingCalls.delete(callId);
+          };
+
+          const onResponseClose = () => {
+            if (!res.writableEnded && this.pendingCalls.has(callId)) {
+              entry.reject(new Error(`ACP client disconnected during Pi tool "${toolName}"`));
+            }
+          };
+
+          const timer = setTimeout(() => {
+            cleanup();
             reject(new Error(`Pi tool "${toolName}" timed out`));
           }, DEFAULT_TOOL_CALL_TIMEOUT_MS);
 
@@ -316,22 +346,21 @@ export class PiMcpToolBridge {
             name: toolName,
             arguments: args,
             resolve: (val) => {
-              clearTimeout(timer);
-              this.pendingCalls.delete(callId);
+              cleanup();
               resolve(val);
             },
             reject: (err) => {
-              clearTimeout(timer);
-              this.pendingCalls.delete(callId);
+              cleanup();
               reject(err);
             },
           };
 
-          req.once("close", () => {
-            if (!res.writableEnded && this.pendingCalls.has(callId)) {
-              entry.reject(new Error(`ACP client disconnected during Pi tool "${toolName}"`));
-            }
-          });
+          if (res.destroyed && !res.writableEnded) {
+            entry.reject(new Error(`ACP client disconnected during Pi tool "${toolName}"`));
+            return;
+          }
+
+          res.once("close", onResponseClose);
 
           this.pendingCalls.set(callId, entry);
           this.callHandler?.(entry);

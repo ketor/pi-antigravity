@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, AssistantMessage, Context, Model, Tool } from "@earendil-works/pi-ai";
@@ -582,9 +583,10 @@ let mainSessionId = null;
 let sidePromptSeen = false;
 const pending = new Map();
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
-const finish = (sid, stopReason, text) => {
+const finish = (sid, stopReason, text, expectedId) => {
   const p = pending.get(sid);
   if (!p) return;
+  if (expectedId !== undefined && p.id !== expectedId) return;
   pending.delete(sid);
   if (text) {
     send({
@@ -637,19 +639,24 @@ process.stdin.on("data", (chunk) => {
         send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "side-start" } } } });
       } else if (text.includes("SIDE_PROMPT")) {
         sidePromptSeen = true;
+        const sideReqId = msg.id;
         setTimeout(() => {
-          finish(sid, "end_turn", "SIDE_OK");
-          if (mainSessionId && pending.has(mainSessionId)) {
-            setTimeout(() => finish(mainSessionId, "end_turn", "MAIN_OK"), 40);
+          finish(sid, "end_turn", "SIDE_OK", sideReqId);
+          const mainPending = mainSessionId ? pending.get(mainSessionId) : undefined;
+          if (mainSessionId && mainPending) {
+            const mainReqId = mainPending.id;
+            setTimeout(() => finish(mainSessionId, "end_turn", "MAIN_OK", mainReqId), 40);
           }
         }, 20);
       } else if (text.includes("MAIN_SLOW")) {
+        const slowReqId = msg.id;
         send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "main-slow-start" } } } });
-        setTimeout(() => finish(sid, "end_turn", "MAIN_SLOW_OK"), 200);
+        setTimeout(() => finish(sid, "end_turn", "MAIN_SLOW_OK", slowReqId), 200);
       } else {
+        const mainReqId = msg.id;
         send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "main-start" } } } });
         if (sidePromptSeen) {
-          setTimeout(() => finish(mainSessionId, "end_turn", "MAIN_OK"), 60);
+          setTimeout(() => finish(mainSessionId, "end_turn", "MAIN_OK", mainReqId), 60);
         }
       }
     }
@@ -1454,6 +1461,208 @@ process.stdin.on("data", (chunk) => {
   } finally {
     await autoApproveManager.shutdown();
     rmSync(autoApproveDir, { recursive: true, force: true });
+  }
+}
+
+// 10. PiMcpToolBridge single-flight start, TCP disconnect rejection, keep-alive stop, and concurrent cold-start scoped tasks
+{
+  const bridge = new PiMcpToolBridge("pi");
+  bridge.setTools([
+    {
+      name: "slow_tool",
+      description: "Slow tool",
+      parameters: { type: "object", properties: {} },
+    },
+  ]);
+  const [urlA, urlB] = await Promise.all([bridge.start(), bridge.start()]);
+  assert.equal(urlA, urlB, "concurrent bridge.start() must share a single bound HTTP server");
+
+  const parsedUrl = new URL(urlA);
+  const acpServer = bridge.toAcpMcpServer();
+  const authHeader = acpServer && "headers" in acpServer ? (acpServer.headers[0]?.value ?? "") : "";
+  let disconnectError: Error | undefined;
+  let disconnectResolve!: () => void;
+  const disconnectSeen = new Promise<void>((resolve) => {
+    disconnectResolve = resolve;
+  });
+
+  bridge.setToolCallHandler((call) => {
+    const originalReject = call.reject;
+    call.reject = (err) => {
+      disconnectError = err;
+      originalReject(err);
+      disconnectResolve();
+    };
+  });
+
+  const abortReq = http.request({
+    host: parsedUrl.hostname,
+    port: Number(parsedUrl.port),
+    path: parsedUrl.pathname,
+    method: "POST",
+    headers: {
+      Authorization: authHeader,
+      "Content-Type": "application/json",
+    },
+  });
+  abortReq.on("error", () => {});
+  abortReq.end(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "slow_tool", arguments: {} },
+    }),
+  );
+
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  abortReq.destroy();
+  await Promise.race([
+    disconnectSeen,
+    new Promise<never>((_resolve, reject) =>
+      setTimeout(() => reject(new Error("bridge did not reject pending tool call on TCP disconnect")), 1_000),
+    ),
+  ]);
+  assert.match(disconnectError?.message ?? "", /disconnected/i);
+
+  const keepAliveAgent = new http.Agent({ keepAlive: true });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const pingReq = http.request(
+        {
+          host: parsedUrl.hostname,
+          port: Number(parsedUrl.port),
+          path: parsedUrl.pathname,
+          method: "POST",
+          agent: keepAliveAgent,
+          headers: {
+            Authorization: authHeader,
+            "Content-Type": "application/json",
+          },
+        },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve());
+        },
+      );
+      pingReq.on("error", reject);
+      pingReq.end(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping", params: {} }));
+    });
+
+    const stopStartedAt = Date.now();
+    await Promise.race([
+      bridge.stop(),
+      new Promise<never>((_resolve, reject) =>
+        setTimeout(() => reject(new Error("bridge.stop() hung on idle keep-alive socket")), 1_000),
+      ),
+    ]);
+    assert.ok(Date.now() - stopStartedAt < 500, "bridge.stop() must close immediately");
+  } finally {
+    keepAliveAgent.destroy();
+    await bridge.stop();
+  }
+
+  // Concurrent cold-start runScopedAcpTask calls must serialize and create only one helper session.
+  const raceDir = mkdtempSync(join(tmpdir(), "acp-scoped-race-"));
+  const raceLogPath = join(raceDir, "events.jsonl");
+  const readRaceEvents = () =>
+    readFileSync(raceLogPath, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { method: string; sessionId?: string; configId?: string; value?: string });
+
+  const RACE_MOCK_SERVER = `
+const fs = require("node:fs");
+const logPath = process.env.ACP_RACE_LOG;
+const log = (entry) => { if (logPath) fs.appendFileSync(logPath, JSON.stringify(entry) + "\\n"); };
+let buf = "";
+let sessionSeq = 0;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  const lines = buf.split("\\n");
+  buf = lines.pop() || "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "Race Mock", version: "1.0.0" } } });
+    } else if (msg.method === "session/new") {
+      setTimeout(() => {
+        sessionSeq += 1;
+        const sid = "race-s-" + sessionSeq;
+        log({ method: "session/new", sessionId: sid });
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            sessionId: sid,
+            configOptions: [
+              { id: "model", category: "model", currentValue: "gemini-4-hydrogen", options: [{ value: "gemini-4-hydrogen" }] },
+              { id: "thought_level", category: "thought_level", currentValue: "low", options: [{ value: "low" }, { value: "high" }] },
+            ],
+          },
+        });
+      }, 40);
+    } else if (msg.method === "session/set_config_option") {
+      log({ method: "session/set_config_option", sessionId: msg.params.sessionId, configId: msg.params.configId, value: msg.params.value });
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "session/close") {
+      log({ method: "session/close", sessionId: msg.params.sessionId });
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "session/prompt") {
+      const sid = msg.params.sessionId;
+      const text = (msg.params.prompt || []).map((b) => b.text || "").join("");
+      log({ method: "session/prompt", sessionId: sid });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok:" + text } },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+`;
+
+  const raceManager = new AcpSessionManager({
+    clientOptions: {
+      binary: process.execPath,
+      args: ["-e", RACE_MOCK_SERVER],
+      env: { ...process.env, ACP_RACE_LOG: raceLogPath },
+    },
+  });
+  try {
+    await raceManager.ensureSession({ cwd: raceDir });
+    setSharedAcpTaskClientProvider(() => raceManager.getAliveClientForScopedTask());
+
+    const [resA, resB] = await Promise.all([
+      runScopedAcpTask({ prompt: "first", cwd: raceDir, allowedTools: new Set(["search_web"]) }),
+      runScopedAcpTask({ prompt: "second", cwd: raceDir, allowedTools: new Set(["search_web"]) }),
+    ]);
+    assert.equal(resA.text, "ok:first");
+    assert.equal(resB.text, "ok:second");
+
+    const events = readRaceEvents();
+    const helperSessions = events.filter((e) => e.method === "session/new");
+    assert.equal(
+      helperSessions.length,
+      2,
+      "1 primary session + exactly 1 serialized helper session for concurrent cold-start calls",
+    );
+    assert.equal(
+      events.filter((e) => e.method === "session/set_config_option").length,
+      0,
+      "matching default model and thought_level must skip redundant set_config_option RPCs",
+    );
+  } finally {
+    setSharedAcpTaskClientProvider(undefined);
+    await shutdownScopedAcpHelper();
+    await raceManager.shutdown();
+    rmSync(raceDir, { recursive: true, force: true });
   }
 }
 

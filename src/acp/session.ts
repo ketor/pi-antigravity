@@ -528,12 +528,16 @@ export class AcpSessionManager {
       .sort()
       .join(",");
 
+    let client: AcpClient;
     if (piTools.length > 0) {
       this.mcpBridge.setTools(piTools);
-      await this.mcpBridge.start();
+      [, client] = await Promise.all([
+        this.mcpBridge.start(),
+        this.ensureClient(cwd, options.signal),
+      ]);
+    } else {
+      client = await this.ensureClient(cwd, options.signal);
     }
-
-    const client = await this.ensureClient(cwd, options.signal);
 
     // If a session was opened before Pi tools were available and tools are now present,
     // start a fresh session so `agy acp` discovers the `pi` MCP server.
@@ -936,7 +940,14 @@ export class AcpSessionManager {
       });
 
       this.client = client;
-      await client.start(signal);
+      try {
+        await client.start(signal);
+      } catch (error) {
+        if (this.client === client) {
+          this.client = undefined;
+        }
+        throw error;
+      }
       this.updateStatusBadge();
       return client;
     })().finally(() => {

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { buildAntigravityCatalog, type AntigravityCatalog } from "../models/grouping.js";
 import { ANTIGRAVITY_MODELS, ANTIGRAVITY_ROUTING } from "../models/models.js";
 import type { ModelInfoRaw } from "../types/types.js";
@@ -89,6 +90,8 @@ function runAgySubcommand(
       stdio: ["ignore", "pipe", "pipe"],
       env: process.env,
     });
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -134,15 +137,17 @@ function runAgySubcommand(
     }
 
     child.stdout?.on("data", (chunk: Buffer | string) => {
-      stdout += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      stdout += typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
     });
     child.stderr?.on("data", (chunk: Buffer | string) => {
-      stderr += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      stderr += typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
     });
     child.once("error", (err) => {
       finish(new Error(`Failed to run ${binary} ${args.join(" ")}: ${err.message}`));
     });
     child.once("close", (code) => {
+      stdout += stdoutDecoder.end();
+      stderr += stderrDecoder.end();
       finish(null, { stdout, stderr, code });
     });
   });

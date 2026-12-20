@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import {
   ACP_AUTH_SENTINEL,
@@ -6,6 +9,7 @@ import {
   AcpRpcError,
   buildCatalogFromAcpModels,
   convertPiMcpServersToAcp,
+  discoverAcpModels,
   formatAcpModelsList,
   formatAgyUsageOutput,
   isAcpApiKey,
@@ -231,6 +235,33 @@ import {
     url: "https://mcp.example.com/sse",
     headers: [{ name: "X-Key", value: "secret" }],
   });
+}
+
+// 5. `discoverAcpModels` preserves multi-byte UTF-8 characters split across stdout chunks
+if (process.platform !== "win32") {
+  const dir = mkdtempSync(join(tmpdir(), "acp-utf8-models-"));
+  const fakeAgy = join(dir, "fake-agy");
+  writeFileSync(
+    fakeAgy,
+    `#!${process.execPath}
+const line = Buffer.from("gemini-4-neon-high\\tGemini 4 Neon 测试🚀 (High)\\n", "utf8");
+const split = line.indexOf(0xe6) + 1;
+process.stdout.write(line.subarray(0, split));
+setTimeout(() => {
+  process.stdout.write(line.subarray(split));
+  process.exit(0);
+}, 10);
+`,
+    "utf8",
+  );
+  chmodSync(fakeAgy, 0o755);
+  try {
+    const discovered = await discoverAcpModels({ binary: fakeAgy, cwd: dir });
+    assert.equal(discovered.rawModels.length, 1);
+    assert.equal(discovered.rawModels[0]?.name, "Gemini 4 Neon 测试🚀 (High)");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 console.log("acp protocol & catalog tests: passed");
