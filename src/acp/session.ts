@@ -14,13 +14,14 @@ import {
   type IncomingPiToolCall,
 } from "./mcp-bridge.js";
 import { AcpClient, type AcpClientOptions, type AcpSessionUpdateHandler } from "./process.js";
-import type {
-  AcpConfigOption,
-  AcpMcpServer,
-  AcpModelInfo,
-  AcpRequestPermissionParams,
-  AcpRequestPermissionResult,
-  AcpSessionUpdateNotification,
+import {
+  AcpRpcError,
+  type AcpConfigOption,
+  type AcpMcpServer,
+  type AcpModelInfo,
+  type AcpRequestPermissionParams,
+  type AcpRequestPermissionResult,
+  type AcpSessionUpdateNotification,
 } from "./protocol.js";
 import {
   isAcpAutoApproveEnabled,
@@ -559,13 +560,36 @@ export class AcpSessionManager {
       }
     }
 
+    const systemAppend = buildPiToolsSystemPromptAppend(piTools);
+    const sessionMeta = systemAppend
+      ? { antigravity: { systemPrompt: { append: systemAppend } } }
+      : undefined;
+
     // Try resuming an existing persisted ACP session when requested.
+    // Prefer `session/resume` over `session/load` when supported to avoid
+    // replaying multi-megabyte conversation histories that Pi already holds.
     if (options.resumeSessionId) {
       try {
-        const loaded = await client.loadSession(
-          { sessionId: options.resumeSessionId, cwd, mcpServers },
-          options.signal,
-        );
+        const resumeParams = {
+          sessionId: options.resumeSessionId,
+          cwd,
+          mcpServers,
+          ...(sessionMeta ? { _meta: sessionMeta } : {}),
+        };
+        let loaded;
+        if (client.supportsSessionResume) {
+          try {
+            loaded = await client.resumeSession(resumeParams, options.signal);
+          } catch (resumeErr) {
+            if (resumeErr instanceof AcpRpcError && resumeErr.code === -32601) {
+              loaded = await client.loadSession(resumeParams, options.signal);
+            } else {
+              throw resumeErr;
+            }
+          }
+        } else {
+          loaded = await client.loadSession(resumeParams, options.signal);
+        }
         this.sessionId = loaded.sessionId || options.resumeSessionId;
         this.sessionCwd = cwd;
         this.backendWarmed = true;
@@ -582,14 +606,11 @@ export class AcpSessionManager {
       }
     }
 
-    const systemAppend = buildPiToolsSystemPromptAppend(piTools);
     const created = await client.newSession(
       {
         cwd,
         mcpServers,
-        ...(systemAppend
-          ? { _meta: { antigravity: { systemPrompt: { append: systemAppend } } } }
-          : {}),
+        ...(sessionMeta ? { _meta: sessionMeta } : {}),
       },
       options.signal,
     );
@@ -863,14 +884,13 @@ export class AcpSessionManager {
     this.clientStartPromise = undefined;
     if (client) {
       if (client.isAlive) {
-        for (const ephemeralId of openEphemeralIds) {
-          await client.closeSession(ephemeralId);
-        }
-        if (oldSessionId) {
-          await client.closeSession(oldSessionId);
+        const toClose = [...openEphemeralIds, ...(oldSessionId ? [oldSessionId] : [])];
+        if (toClose.length > 0) {
+          await Promise.all(toClose.map((id) => client.closeSession(id)));
         }
       }
-      await client.stop();
+      await Promise.all([client.stop(), this.mcpBridge.stop()]);
+      return;
     }
     await this.mcpBridge.stop();
   }

@@ -226,6 +226,16 @@ export default function (pi: ExtensionAPI): void {
     acpManager.markPrimaryTurnStarting();
   });
 
+  // If Pi ends an agent turn (e.g. user presses Ctrl+C during a local tool
+  // execution), immediately cancel any suspended ACP prompt turn instead of
+  // leaving the MCP HTTP request hanging until the 10-minute tool timeout.
+  pi.on("agent_end", (_event, ctx) => {
+    acpManager.ui.setContext(ctx);
+    if (acpManager.getActiveTurn()) {
+      acpManager.cancelActiveTurn("Pi agent turn ended");
+    }
+  });
+
   pi.on("model_select", async (event, ctx) => {
     acpManager.ui.setContext(ctx);
     if (event.model.provider !== PROVIDER_ID) return;

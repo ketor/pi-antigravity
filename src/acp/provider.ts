@@ -775,6 +775,7 @@ export function streamAntigravityAcp(
         // Build the multi-turn ACP controller that bridges Pi MCP tool calls cleanly.
         const suspendedCalls = new Map<string, IncomingPiToolCall>();
         let currentSink: ActiveAcpTurnSink | undefined;
+        let bufferedChunks: Array<{ kind: "thinking" | "text"; text: string }> = [];
         let queuedCalls: IncomingPiToolCall[] = [];
         let batchQueued = false;
         let completedResult:
@@ -817,11 +818,23 @@ export function streamAntigravityAcp(
               pending.reject(err);
             }
             queuedCalls = [];
+            bufferedChunks = [];
             client.cancel(sessionId);
             cleanupTurn();
           },
           attachSink: (sink: ActiveAcpTurnSink) => {
             currentSink = sink;
+            if (bufferedChunks.length > 0) {
+              const chunks = bufferedChunks;
+              bufferedChunks = [];
+              for (const chunk of chunks) {
+                if (chunk.kind === "thinking") {
+                  sink.onThinking(chunk.text);
+                } else {
+                  sink.onText(chunk.text);
+                }
+              }
+            }
             if (queuedCalls.length > 0) {
               flushToolBatch();
             } else if (completedResult) {
@@ -848,7 +861,10 @@ export function streamAntigravityAcp(
                 isRecord(update.content) && typeof update.content.text === "string"
                   ? sanitizeText(update.content.text)
                   : "";
-              currentSink?.onThinking(text);
+              if (text) {
+                if (currentSink) currentSink.onThinking(text);
+                else if (!cancelled) bufferedChunks.push({ kind: "thinking", text });
+              }
               break;
             }
             case "agent_message_chunk": {
@@ -856,7 +872,10 @@ export function streamAntigravityAcp(
                 isRecord(update.content) && typeof update.content.text === "string"
                   ? sanitizeText(update.content.text)
                   : "";
-              currentSink?.onText(text);
+              if (text) {
+                if (currentSink) currentSink.onText(text);
+                else if (!cancelled) bufferedChunks.push({ kind: "text", text });
+              }
               break;
             }
             case "tool_call":

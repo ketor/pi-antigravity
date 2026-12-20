@@ -127,11 +127,14 @@ console.log(
   "provider registration: background interactive refresh and awaited headless refresh passed",
 );
 
-// Compaction lifecycle hooks and persisted session lookup
+// Compaction & agent_end lifecycle hooks and persisted session lookup
 const onBeforeCompact = eventHandlers.get("session_before_compact");
 const onCompact = eventHandlers.get("session_compact");
+const onAgentEnd = eventHandlers.get("agent_end");
 assert.ok(onBeforeCompact, "session_before_compact handler registered");
 assert.ok(onCompact, "session_compact handler registered");
+assert.ok(onAgentEnd, "agent_end handler registered");
+onAgentEnd({}, { model: { provider: "antigravity" } });
 
 const agyCtx = { model: { provider: "antigravity" } };
 const otherCtx = { model: { provider: "openai" } };

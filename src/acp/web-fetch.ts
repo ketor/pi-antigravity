@@ -3,12 +3,47 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDocument } from "@mixmark-io/domino";
-import TurndownService from "turndown";
-import { gfm } from "turndown-plugin-gfm";
+import type { createDocument as CreateDocumentFn } from "@mixmark-io/domino";
+import type TurndownServiceType from "turndown";
+import type { gfm as GfmPlugin } from "turndown-plugin-gfm";
 import { redactSecrets } from "../utils/security.js";
 import { cleanText } from "../utils/text.js";
 import { antigravityEnv } from "../utils/util.js";
+
+type HtmlMarkdownDeps = {
+  createDocument: typeof CreateDocumentFn;
+  TurndownService: typeof TurndownServiceType;
+  gfm: typeof GfmPlugin;
+};
+
+let htmlMarkdownDepsPromise: Promise<HtmlMarkdownDeps> | undefined;
+
+/**
+ * Lazy-load `@mixmark-io/domino` + `turndown` + `turndown-plugin-gfm` (~480 KB)
+ * only when an HTML page is actually converted, keeping extension startup lean.
+ */
+function loadHtmlMarkdownDeps(): Promise<HtmlMarkdownDeps> {
+  if (!htmlMarkdownDepsPromise) {
+    htmlMarkdownDepsPromise = Promise.all([
+      import("@mixmark-io/domino"),
+      import("turndown"),
+      import("turndown-plugin-gfm"),
+    ]).then(
+      ([dominoMod, turndownMod, gfmMod]) => ({
+        createDocument: dominoMod.createDocument,
+        TurndownService:
+          (turndownMod as unknown as { default?: HtmlMarkdownDeps["TurndownService"] }).default ??
+          (turndownMod as unknown as HtmlMarkdownDeps["TurndownService"]),
+        gfm: gfmMod.gfm,
+      }),
+      (error) => {
+        htmlMarkdownDepsPromise = undefined;
+        throw error;
+      },
+    );
+  }
+  return htmlMarkdownDepsPromise;
+}
 
 const DEFAULT_MAX_CHARS = 60_000;
 const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
@@ -119,7 +154,8 @@ async function assertResolvedHostPublic(url: string): Promise<void> {
   }
 }
 
-export function htmlToMarkdown(html: string): { title?: string; markdown: string } {
+export async function htmlToMarkdown(html: string): Promise<{ title?: string; markdown: string }> {
+  const { createDocument, TurndownService, gfm } = await loadHtmlMarkdownDeps();
   const doc = createDocument(html);
   const title = cleanText(doc.title, 200);
 
@@ -300,7 +336,7 @@ export async function executeSafeWebFetch(options: {
   if (options.raw || !isHtml) {
     bodyText = rawBody;
   } else {
-    const converted = htmlToMarkdown(rawBody);
+    const converted = await htmlToMarkdown(rawBody);
     title = converted.title;
     bodyText = converted.markdown;
   }

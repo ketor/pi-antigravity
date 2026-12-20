@@ -7,6 +7,7 @@ import {
   executeSafeWebFetch,
   generateAcpImage,
   getAgyCreditsStatus,
+  htmlToMarkdown,
   parseFetchCommandArgs,
   parseImageCommandArgs,
   parseSearchCommandArgs,
@@ -186,6 +187,12 @@ process.stdin.on("data", (d) => {
   assert.equal(longRes.truncated, true);
   assert.ok(longRes.savedPath && readFileSync(longRes.savedPath, "utf8").length > 2000);
   rmSync(join(longRes.savedPath, ".."), { recursive: true, force: true });
+
+  const directConverted = await htmlToMarkdown(
+    "<html><head><title>Lazy Title</title></head><body><main><p>Lazy <em>works</em></p></main></body></html>",
+  );
+  assert.equal(directConverted.title, "Lazy Title");
+  assert.match(directConverted.markdown, /Lazy _works_|Lazy \*works\*/);
 
   // 5. Official `agy` settings credits toggle preserves unrelated keys
   const settingsFile = join(scratch, "settings.json");

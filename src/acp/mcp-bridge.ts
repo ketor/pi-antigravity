@@ -405,6 +405,14 @@ const MAX_COMPACT_SCHEMA_FIELDS = 16;
 function formatCompactSchemaType(schema: unknown, depth: number): string {
   if (!isRecord(schema)) return "any";
 
+  if (
+    typeof schema.const === "string" ||
+    typeof schema.const === "number" ||
+    typeof schema.const === "boolean"
+  ) {
+    return JSON.stringify(schema.const);
+  }
+
   if (Array.isArray(schema.enum) && schema.enum.length > 0) {
     const primitives = schema.enum.filter(
       (v): v is string | number | boolean =>

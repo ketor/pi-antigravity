@@ -1841,4 +1841,251 @@ process.stdin.on("data", (chunk) => {
   }
 }
 
+// 22. Persisted session recovery prefers `session/resume` (zero replay) with `-32601` fallback to `session/load`
+{
+  const RESUME_ACP_SERVER = `
+const fs = require("node:fs");
+const logFile = process.env.ACP_RESUME_LOG;
+const mode = process.env.ACP_RESUME_MODE || "resume";
+const log = (obj) => fs.appendFileSync(logFile, JSON.stringify(obj) + "\\n");
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  const lines = buf.split("\\n");
+  buf = lines.pop() || "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: true,
+            sessionCapabilities: mode === "load-only" ? { load: {} } : { resume: {}, load: {} },
+          },
+        },
+      });
+    } else if (msg.method === "session/resume") {
+      log({ method: "session/resume", sessionId: msg.params.sessionId, hasMeta: Boolean(msg.params._meta?.antigravity?.systemPrompt?.append) });
+      if (mode === "resume-32601") {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
+      } else {
+        send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId, configOptions: [] } });
+      }
+    } else if (msg.method === "session/load") {
+      log({ method: "session/load", sessionId: msg.params.sessionId, hasMeta: Boolean(msg.params._meta?.antigravity?.systemPrompt?.append) });
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId, configOptions: [] } });
+    } else if (msg.method === "session/close") {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    }
+  }
+});
+`;
+  const sampleTool: Tool = {
+    name: "read",
+    description: "Read file",
+    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+  };
+  for (const mode of ["resume", "resume-32601", "load-only"] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `acp-resume-${mode}-`));
+    const logFile = join(dir, "events.jsonl");
+    const mgr = new AcpSessionManager({
+      clientOptions: {
+        binary: process.execPath,
+        args: ["-e", RESUME_ACP_SERVER],
+        env: { ...process.env, ACP_RESUME_LOG: logFile, ACP_RESUME_MODE: mode },
+      },
+    });
+    try {
+      const ensured = await mgr.ensureSession({
+        cwd: dir,
+        resumeSessionId: "persisted-s1",
+        piTools: [sampleTool],
+      });
+      assert.equal(ensured.sessionId, "persisted-s1");
+      assert.equal(ensured.isFresh, false);
+      const events = readFileSync(logFile, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as { method: string; sessionId: string; hasMeta: boolean });
+      if (mode === "resume") {
+        assert.deepEqual(
+          events.map((e) => e.method),
+          ["session/resume"],
+          "must prefer session/resume without calling session/load",
+        );
+        assert.equal(events[0]?.hasMeta, true, "must forward systemPrompt.append _meta on resume");
+      } else if (mode === "resume-32601") {
+        assert.deepEqual(
+          events.map((e) => e.method),
+          ["session/resume", "session/load"],
+          "must fall back to session/load on -32601 method-not-found",
+        );
+      } else {
+        assert.deepEqual(
+          events.map((e) => e.method),
+          ["session/load"],
+          "must use session/load when resume capability is absent",
+        );
+      }
+    } finally {
+      await mgr.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+}
+
+// 23. Detached sink buffers trailing thinking/text chunks across tool handoff without loss
+{
+  const DETACHED_CHUNK_SERVER = `
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+let piServer = null;
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  const lines = buf.split("\\n");
+  buf = lines.pop() || "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+    } else if (msg.method === "session/new") {
+      piServer = (msg.params.mcpServers || []).find((s) => s.name === "pi");
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "detach-s1", configOptions: [] } });
+    } else if (msg.method === "session/close") {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "session/prompt") {
+      const promptId = msg.id;
+      const sid = msg.params.sessionId;
+      const headers = { "Content-Type": "application/json" };
+      for (const h of piServer.headers || []) headers[h.name] = h.value;
+      const toolReq = fetch(piServer.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "ping", arguments: {} },
+        }),
+      });
+      // Emit thinking + text chunks while the HTTP tools/call is suspended and
+      // the primary sink is detached waiting for Pi to execute the tool.
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "buffered-thought" } },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "buffered-prefix:" } },
+          },
+        });
+      }, 25);
+      toolReq.then(async (res) => {
+        await res.json();
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "after-tool" } },
+          },
+        });
+        send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+      });
+    }
+  }
+});
+`;
+  const detachMgr = new AcpSessionManager({
+    clientOptions: { binary: process.execPath, args: ["-e", DETACHED_CHUNK_SERVER] },
+  });
+  const pingTool: Tool = {
+    name: "ping",
+    description: "Ping",
+    parameters: { type: "object", properties: {} },
+  };
+  try {
+    const u1 = { role: "user" as const, content: "run ping", timestamp: 1 };
+    const r1 = await streamAntigravityAcp(
+      mockModel,
+      { messages: [u1], tools: [pingTool] },
+      { sessionId: "pi-detach" },
+      detachMgr,
+    ).result();
+    assert.equal(r1.stopReason, "toolUse");
+    const callBlock = r1.content.find((b) => b.type === "toolCall");
+    assert.ok(callBlock && callBlock.type === "toolCall");
+
+    // Wait long enough for the server's detached chunks to arrive before Case 1 attaches.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const tr = {
+      role: "toolResult" as const,
+      toolCallId: callBlock.id,
+      toolName: "ping",
+      content: [{ type: "text" as const, text: "pong" }],
+      isError: false,
+      timestamp: 2,
+    };
+    const r2 = await streamAntigravityAcp(
+      mockModel,
+      { messages: [u1, r1, tr], tools: [pingTool] },
+      { sessionId: "pi-detach" },
+      detachMgr,
+    ).result();
+    assert.equal(r2.stopReason, "stop");
+    const thought = r2.content.find((b) => b.type === "thinking");
+    const text = r2.content.find((b) => b.type === "text");
+    assert.equal(
+      thought && thought.type === "thinking" ? thought.thinking : "",
+      "buffered-thought",
+      "thinking chunk emitted while sink was detached must be replayed on attachSink",
+    );
+    assert.equal(
+      text && text.type === "text" ? text.text : "",
+      "buffered-prefix:after-tool",
+      "text chunk emitted while sink was detached must be replayed in order",
+    );
+  } finally {
+    await detachMgr.shutdown();
+  }
+}
+
+// 24. Compact Pi tool signature formatter preserves TypeBox JSON Schema `const` literals
+{
+  const literalTool: Tool = {
+    name: "mode_tool",
+    description: "Tool with TypeBox const unions",
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          anyOf: [
+            { const: "start", type: "string" },
+            { const: "stop", type: "string" },
+          ],
+        },
+        version: { const: 2, type: "number" },
+      },
+      required: ["action"],
+    },
+  };
+  const [sig] = formatCompactPiToolSignatures([literalTool]);
+  assert.equal(sig, '- mode_tool({action:"start"|"stop", version?:2})');
+}
+
 console.log("acp stream, ui bridge & Pi MCP tool loop tests: passed");

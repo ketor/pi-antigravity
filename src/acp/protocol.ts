@@ -132,6 +132,7 @@ export type AcpSessionLoadParams = {
   sessionId: string;
   cwd: string;
   mcpServers: AcpMcpServer[];
+  _meta?: Record<string, unknown>;
 };
 
 export type AcpSessionLoadResult = {
@@ -141,6 +142,9 @@ export type AcpSessionLoadResult = {
   configOptions?: AcpConfigOption[];
   _meta?: Record<string, unknown>;
 };
+
+export type AcpSessionResumeParams = AcpSessionLoadParams;
+export type AcpSessionResumeResult = AcpSessionLoadResult;
 
 export type AcpSessionListParams = {
   cwd?: string;

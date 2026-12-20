@@ -16,6 +16,8 @@ import {
   type AcpSessionLoadResult,
   type AcpSessionNewParams,
   type AcpSessionNewResult,
+  type AcpSessionResumeParams,
+  type AcpSessionResumeResult,
   type AcpSessionUpdateNotification,
 } from "./protocol.js";
 import { isAcpSandboxEnabled, resolveAcpAddDirs, resolveAgyBinary } from "./transport.js";
@@ -114,6 +116,11 @@ export class AcpClient {
     return Boolean(caps?.sessionCapabilities?.list ?? caps?.session_capabilities?.list);
   }
 
+  get supportsSessionResume(): boolean {
+    const caps = this.initResult?.agentCapabilities;
+    return Boolean(caps?.sessionCapabilities?.resume ?? caps?.session_capabilities?.resume);
+  }
+
   get dangerouslySkipPermissions(): boolean {
     return Boolean(this.options.dangerouslySkipPermissions);
   }
@@ -164,6 +171,17 @@ export class AcpClient {
   ): Promise<AcpSessionLoadResult> {
     const rpc = this.requireRpc();
     return rpc.request<AcpSessionLoadResult>("session/load", params, {
+      signal,
+      timeoutMs: CONTROL_TIMEOUT_MS,
+    });
+  }
+
+  async resumeSession(
+    params: AcpSessionResumeParams,
+    signal?: AbortSignal,
+  ): Promise<AcpSessionResumeResult> {
+    const rpc = this.requireRpc();
+    return rpc.request<AcpSessionResumeResult>("session/resume", params, {
       signal,
       timeoutMs: CONTROL_TIMEOUT_MS,
     });
@@ -250,6 +268,8 @@ export class AcpClient {
         if (settled) return;
         settled = true;
         clearTimeout(killTimer);
+        child.off("exit", done);
+        child.off("close", done);
         resolve();
       };
       child.once("exit", done);
@@ -329,11 +349,15 @@ export class AcpClient {
     };
     child.stderr.on("data", (chunk: Buffer | string) => {
       stderrBuf += typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
-      let nl = stderrBuf.indexOf("\n");
+      let start = 0;
+      let nl = stderrBuf.indexOf("\n", start);
       while (nl !== -1) {
-        pushStderrLine(stderrBuf.slice(0, nl));
-        stderrBuf = stderrBuf.slice(nl + 1);
-        nl = stderrBuf.indexOf("\n");
+        pushStderrLine(stderrBuf.slice(start, nl));
+        start = nl + 1;
+        nl = stderrBuf.indexOf("\n", start);
+      }
+      if (start > 0) {
+        stderrBuf = stderrBuf.slice(start);
       }
     });
     child.stderr.on("end", () => {

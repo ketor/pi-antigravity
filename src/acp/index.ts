@@ -50,6 +50,8 @@ export {
   type AcpSessionLoadResult,
   type AcpSessionNewParams,
   type AcpSessionNewResult,
+  type AcpSessionResumeParams,
+  type AcpSessionResumeResult,
   type AcpSessionUpdate,
   type AcpSessionUpdateNotification,
   type AcpToolLocation,
