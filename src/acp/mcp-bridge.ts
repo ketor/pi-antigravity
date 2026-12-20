@@ -362,6 +362,76 @@ export function filterPiToolsForAcpBridge(tools: readonly Tool[]): Tool[] {
   return tools.filter((tool) => !ACP_NATIVE_EQUIVALENT_PI_TOOLS.has(tool.name));
 }
 
+const MAX_COMPACT_ENUM_VALUES = 8;
+const MAX_COMPACT_SCHEMA_FIELDS = 16;
+
+function formatCompactSchemaType(schema: unknown, depth: number): string {
+  if (!isRecord(schema)) return "any";
+
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    const primitives = schema.enum.filter(
+      (v): v is string | number | boolean =>
+        typeof v === "string" || typeof v === "number" || typeof v === "boolean",
+    );
+    if (primitives.length === schema.enum.length && primitives.length <= MAX_COMPACT_ENUM_VALUES) {
+      return primitives.map((v) => JSON.stringify(v)).join("|");
+    }
+  }
+
+  const union = Array.isArray(schema.anyOf)
+    ? schema.anyOf
+    : Array.isArray(schema.oneOf)
+      ? schema.oneOf
+      : undefined;
+  if (union && union.length > 0) {
+    const parts = union.map((branch) => formatCompactSchemaType(branch, depth));
+    return [...new Set(parts)].join("|");
+  }
+
+  if (Array.isArray(schema.type)) {
+    const types = schema.type.filter((t): t is string => typeof t === "string");
+    return types.length > 0 ? types.join("|") : "any";
+  }
+
+  if (schema.type === "array") {
+    const itemType = schema.items ? formatCompactSchemaType(schema.items, depth) : "any";
+    return itemType.includes("|") ? `(${itemType})[]` : `${itemType}[]`;
+  }
+
+  if (schema.type === "object" && isRecord(schema.properties) && depth < 1) {
+    return formatCompactObjectParams(schema, depth + 1);
+  }
+
+  return typeof schema.type === "string" ? schema.type : "any";
+}
+
+function formatCompactObjectParams(schema: unknown, depth = 0): string {
+  if (!isRecord(schema) || !isRecord(schema.properties)) return "{}";
+  const req = new Set(
+    Array.isArray(schema.required)
+      ? schema.required.filter((k): k is string => typeof k === "string")
+      : [],
+  );
+  const entries = Object.entries(schema.properties);
+  const shown = entries.slice(0, MAX_COMPACT_SCHEMA_FIELDS).map(([key, prop]) => {
+    const opt = req.has(key) ? "" : "?";
+    return `${key}${opt}:${formatCompactSchemaType(prop, depth)}`;
+  });
+  if (entries.length > MAX_COMPACT_SCHEMA_FIELDS) {
+    shown.push("...");
+  }
+  return `{${shown.join(", ")}}`;
+}
+
+/**
+ * Format compact parameter signatures for Pi MCP tools so `agy acp` can invoke
+ * lazy-loaded `pi` tools on the first turn without spending an extra LLM
+ * round-trip reading `<appDataDir>/mcp/pi/*.json`.
+ */
+export function formatCompactPiToolSignatures(tools: readonly Tool[]): string[] {
+  return tools.map((tool) => `- ${tool.name}(${formatCompactObjectParams(tool.parameters)})`);
+}
+
 /**
  * Build the `_meta.antigravity.systemPrompt.append` text that instructs `agy acp`
  * to execute coding/URL/custom tasks through Pi's native tools on the `pi`
@@ -372,10 +442,13 @@ export function buildPiToolsSystemPromptAppend(tools: readonly Tool[]): string |
   const bridged = filterPiToolsForAcpBridge(tools);
   if (bridged.length === 0) return undefined;
   const names = bridged.map((t) => t.name);
+  const signatures = formatCompactPiToolSignatures(bridged);
   return [
     "You are running inside Pi Coding Agent.",
     `Pi provides its native tools on the MCP server named "pi": ${names.join(", ")}.`,
     'ALWAYS prefer calling these Pi tools via `call_mcp_tool` with `ServerName: "pi"` instead of your built-in file or shell tools whenever a matching Pi tool is available (for example, use Pi `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `read_url_content`).',
+    "Pi MCP tool parameter signatures (call directly via `call_mcp_tool` without reading `mcp/pi/*.json` first unless you need full JSON Schema details):",
+    ...signatures,
     "For web search and image generation, use your own built-in `search_web` tool and `image-generator` subagent directly instead of spawning nested MCP calls.",
     "This ensures Pi executes coding tools natively with the user's extensions, hooks, diffs, and UI without extra session overhead.",
   ].join("\n");

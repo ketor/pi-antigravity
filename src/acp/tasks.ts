@@ -25,9 +25,18 @@ export type ImageAspectRatio = (typeof IMAGE_ASPECT_RATIOS)[number];
 const PREFERRED_TASK_MODEL = "gemini-4-hydrogen";
 const HELPER_IDLE_TTL_MS = 5 * 60 * 1000;
 
+type SharedAcpTaskClientHandle = {
+  client: AcpClient;
+  setAllowedTools: (sessionId: string, tools: ReadonlySet<string> | undefined) => void;
+};
+
+export type SharedAcpTaskClientProvider = () => SharedAcpTaskClientHandle | undefined;
+
 type WarmHelperState = {
   key: string;
   client: AcpClient;
+  ownsClient: boolean;
+  setAllowedTools?: (sessionId: string, tools: ReadonlySet<string> | undefined) => void;
   sessionId: string;
   configOptions?: Array<{ id: string; category?: string; options?: Array<{ value: string }> }>;
   activeAllowedTools: ReadonlySet<string>;
@@ -36,6 +45,18 @@ type WarmHelperState = {
 };
 
 let warmHelper: WarmHelperState | undefined;
+let sharedTaskClientProvider: SharedAcpTaskClientProvider | undefined;
+
+/**
+ * Register a provider for an already-running `AcpClient` (such as the primary
+ * `AcpSessionManager` client) so scoped helper tasks reuse it instead of
+ * spawning a duplicate `agy acp` process.
+ */
+export function setSharedAcpTaskClientProvider(
+  provider: SharedAcpTaskClientProvider | undefined,
+): void {
+  sharedTaskClientProvider = provider;
+}
 
 function resetHelperIdleTimer(state: WarmHelperState): void {
   if (state.idleTimer) clearTimeout(state.idleTimer);
@@ -56,10 +77,15 @@ export async function shutdownScopedAcpHelper(): Promise<void> {
   warmHelper = undefined;
   if (!current) return;
   if (current.idleTimer) clearTimeout(current.idleTimer);
-  if (current.client.isAlive) {
+  if (current.sessionId) {
+    current.setAllowedTools?.(current.sessionId, undefined);
+  }
+  if (current.client.isAlive && current.sessionId) {
     await current.client.closeSession(current.sessionId);
   }
-  await current.client.stop();
+  if (current.ownsClient) {
+    await current.client.stop();
+  }
 }
 
 function pickAllowOption(params: AcpRequestPermissionParams): AcpRequestPermissionResult {
@@ -127,25 +153,32 @@ export async function runScopedAcpTask(options: AcpTaskOptions): Promise<AcpTask
     }
 
     if (!warmHelper) {
-      const client = new AcpClient({ binary: options.binary, cwd });
+      const shared = !options.binary ? sharedTaskClientProvider?.() : undefined;
+      const client = shared?.client ?? new AcpClient({ binary: options.binary, cwd });
+      const ownsClient = shared === undefined;
       const state: WarmHelperState = {
         key,
         client,
+        ownsClient,
+        setAllowedTools: shared?.setAllowedTools,
         sessionId: "",
         activeAllowedTools: options.allowedTools,
         lock: nextLock,
       };
-      client.setPermissionHandler((params) => {
-        const toolName = normalizeToolName(params);
-        if (state.activeAllowedTools.has(toolName)) {
-          return pickAllowOption(params);
-        }
-        return { outcome: { outcome: "cancelled" } };
-      });
-      await client.start(options.signal);
+      if (ownsClient) {
+        client.setPermissionHandler((params) => {
+          const toolName = normalizeToolName(params);
+          if (state.activeAllowedTools.has(toolName)) {
+            return pickAllowOption(params);
+          }
+          return { outcome: { outcome: "cancelled" } };
+        });
+        await client.start(options.signal);
+      }
       const created = await client.newSession({ cwd, mcpServers: [] }, options.signal);
       state.sessionId = created.sessionId;
       state.configOptions = created.configOptions;
+      state.setAllowedTools?.(state.sessionId, state.activeAllowedTools);
 
       const modelOpt = created.configOptions?.find(
         (o) => o.id === "model" || o.category === "model",
@@ -167,6 +200,7 @@ export async function runScopedAcpTask(options: AcpTaskOptions): Promise<AcpTask
 
     const state = warmHelper;
     state.activeAllowedTools = options.allowedTools;
+    state.setAllowedTools?.(state.sessionId, state.activeAllowedTools);
     resetHelperIdleTimer(state);
 
     const thoughtOpt = state.configOptions?.find(

@@ -1,4 +1,5 @@
 import type { Readable, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { isRecord } from "../utils/util.js";
 
 export type JsonRpcId = number | string;
@@ -56,6 +57,7 @@ export type AcpInitializeResult = {
       sse?: boolean;
     };
     sessionCapabilities?: Record<string, unknown>;
+    session_capabilities?: Record<string, unknown>;
     _meta?: Record<string, unknown>;
   };
   authMethods?: Array<{
@@ -138,6 +140,19 @@ export type AcpSessionLoadResult = {
   modes?: AcpSessionNewResult["modes"];
   configOptions?: AcpConfigOption[];
   _meta?: Record<string, unknown>;
+};
+
+export type AcpSessionListParams = {
+  cwd?: string;
+};
+
+export type AcpSessionListResult = {
+  sessions?: Array<{
+    sessionId?: string;
+    cwd?: string;
+    title?: string;
+    updatedAt?: string;
+  }>;
 };
 
 export type AcpPromptBlock =
@@ -285,12 +300,13 @@ export class AcpRpcConnection {
   private readonly requestHandlers = new Map<string, AcpRequestHandler>();
   private readonly onMalformedLine?: (line: string) => void;
   private nextId = 1;
+  private readonly decoder = new StringDecoder("utf8");
   private buffer = "";
   private closed = false;
   private closeError?: Error;
 
   private readonly handleData = (chunk: Buffer | string): void => {
-    this.buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    this.buffer += typeof chunk === "string" ? chunk : this.decoder.write(chunk);
     let newlineIndex = this.buffer.indexOf("\n");
     while (newlineIndex !== -1) {
       const line = this.buffer.slice(0, newlineIndex).replace(/\r$/, "");
@@ -303,6 +319,11 @@ export class AcpRpcConnection {
   };
 
   private readonly handleEnd = (): void => {
+    const tail = (this.buffer + this.decoder.end()).replace(/\r$/, "");
+    this.buffer = "";
+    if (tail.trim()) {
+      this.processLine(tail);
+    }
     this.close(new Error("ACP stdio stream closed"));
   };
 

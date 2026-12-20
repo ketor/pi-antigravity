@@ -107,6 +107,26 @@ import {
   // Timeout
   await assert.rejects(rpc.request("session/slow", {}, { timeoutMs: 25 }), /timed out/i);
 
+  // Multi-byte UTF-8 sequence split across chunk boundaries must decode cleanly
+  const utf8In = new PassThrough();
+  const utf8Out = new PassThrough();
+  const utf8Rpc = new AcpRpcConnection(utf8In, utf8Out);
+  const decodedTexts: string[] = [];
+  utf8Rpc.onNotification("session/update", (p) => {
+    decodedTexts.push(String((p as { text?: string }).text ?? ""));
+  });
+  const utf8Payload = Buffer.from(
+    JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { text: "你好世界🚀" } }) +
+      "\n",
+    "utf8",
+  );
+  const splitIdx = utf8Payload.indexOf(0xe4);
+  assert.ok(splitIdx > 0, "expected UTF-8 lead byte for 你");
+  utf8In.write(utf8Payload.subarray(0, splitIdx + 1));
+  utf8In.write(utf8Payload.subarray(splitIdx + 1));
+  assert.deepEqual(decodedTexts, ["你好世界🚀"]);
+  utf8Rpc.close();
+
   // Close rejects in-flight requests
   const inflight = rpc.request("session/pending");
   rpc.close(new Error("boom"));

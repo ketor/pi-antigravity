@@ -3,6 +3,11 @@ import type { RegisteredMcpServer } from "@earendil-works/pi-coding-agent";
 import { getAntigravityRequestModelId } from "../models/models.js";
 import { isRecord } from "../utils/util.js";
 import {
+  buildCatalogFromAcpModels,
+  discoverAcpModels,
+  type AcpDiscoveredModels,
+} from "./catalog.js";
+import {
   PiMcpToolBridge,
   buildPiToolsSystemPromptAppend,
   filterPiToolsForAcpBridge,
@@ -17,7 +22,12 @@ import type {
   AcpRequestPermissionResult,
   AcpSessionUpdateNotification,
 } from "./protocol.js";
-import { isAcpAutoApproveEnabled, resolveAcpInitialMode, type AcpMode } from "./transport.js";
+import {
+  isAcpAutoApproveEnabled,
+  isAgyAvailable,
+  resolveAcpInitialMode,
+  type AcpMode,
+} from "./transport.js";
 import { AcpUiBridge } from "./ui.js";
 
 export type AcpAvailableCommand = {
@@ -215,10 +225,13 @@ export class AcpSessionManager {
   readonly ui = new AcpUiBridge();
   readonly mcpBridge = new PiMcpToolBridge("pi");
   private readonly clientFactory: (options: AcpClientOptions) => AcpClient;
+  private readonly hasCustomClientFactory: boolean;
   private readonly clientOptions: AcpClientOptions;
   private readonly enablePiToolsBridge: boolean;
   private client?: AcpClient;
   private clientStartPromise?: Promise<AcpClient>;
+  private backendWarmed = false;
+  private prewarmPromise?: Promise<void>;
   private primaryPiSessionId?: string;
   private primaryTurnStarting = false;
   private sessionId?: string;
@@ -237,6 +250,7 @@ export class AcpSessionManager {
   private activeTurn?: ActiveAcpTurnController;
   private primaryTurnPending = false;
   private readonly ephemeralSessionIds = new Set<string>();
+  private readonly scopedSessionAllowedTools = new Map<string, ReadonlySet<string>>();
   private unsubscribeUpdates?: () => void;
   private readonly externalUpdateListeners = new Set<AcpSessionUpdateHandler>();
   private getMcpServersFn?: () => readonly RegisteredMcpServer[];
@@ -250,6 +264,7 @@ export class AcpSessionManager {
     enablePiToolsBridge?: boolean;
   }) {
     this.clientOptions = options?.clientOptions ?? {};
+    this.hasCustomClientFactory = options?.clientFactory !== undefined;
     this.clientFactory = options?.clientFactory ?? ((opts) => new AcpClient(opts));
     this.mode = options?.mode ?? resolveAcpInitialMode();
     this.autoApprove = options?.autoApprove ?? isAcpAutoApproveEnabled();
@@ -371,6 +386,127 @@ export class AcpSessionManager {
     };
   }
 
+  /**
+   * Warm the persistent `agy acp` process and its internal language-server
+   * backend in the background via `session/list`, avoiding the ~3.5s cold boot
+   * on the first user prompt without creating empty conversation files.
+   */
+  async prewarm(options?: { cwd?: string; signal?: AbortSignal }): Promise<void> {
+    if (this.backendWarmed && this.client?.isAlive) {
+      return;
+    }
+    if (this.prewarmPromise) {
+      return this.prewarmPromise;
+    }
+    if (!this.hasCustomClientFactory && !this.clientOptions.binary && !isAgyAvailable()) {
+      return;
+    }
+
+    const cwd = options?.cwd || this.ui.context?.cwd || process.cwd();
+    const run = (async () => {
+      const client = await this.ensureClient(cwd, options?.signal);
+      if (client.supportsSessionList) {
+        await client.listSessions({ cwd }, options?.signal);
+        this.backendWarmed = true;
+      }
+    })().finally(() => {
+      if (this.prewarmPromise === run) {
+        this.prewarmPromise = undefined;
+      }
+    });
+
+    this.prewarmPromise = run;
+    return run;
+  }
+
+  /**
+   * Discover available models, reusing the live `agy acp` process when active
+   * (or when `allowStart` is set for an Antigravity session) so refreshes avoid
+   * spawning a separate ~6s `agy models` process and double-booting the backend.
+   */
+  async discoverModels(options?: {
+    cwd?: string;
+    signal?: AbortSignal;
+    force?: boolean;
+    allowStart?: boolean;
+  }): Promise<AcpDiscoveredModels> {
+    const cwd = options?.cwd || this.ui.context?.cwd || process.cwd();
+    if (!options?.force && this.client?.isAlive && this.availableModels.length > 0) {
+      return {
+        catalog: buildCatalogFromAcpModels(this.availableModels),
+        rawModels: [...this.availableModels],
+        configOptions: this.configOptions.length > 0 ? [...this.configOptions] : undefined,
+        agentVersion: this.client.agentInfo?.version,
+        tierName: this.tierName,
+      };
+    }
+
+    if (this.client?.isAlive || options?.allowStart) {
+      try {
+        const client = await this.ensureClient(cwd, options?.signal);
+        const created = await client.newSession({ cwd, mcpServers: [] }, options?.signal);
+        this.ephemeralSessionIds.add(created.sessionId);
+        try {
+          const rawModels = created.models?.availableModels ?? [];
+          if (rawModels.length > 0) {
+            this.backendWarmed = true;
+            this.availableModels = rawModels;
+            const tier = extractTierName(created._meta);
+            if (tier) this.tierName = tier;
+            if (!this.sessionId && created.configOptions) {
+              this.ingestConfigOptions(created.configOptions);
+            }
+            return {
+              catalog: buildCatalogFromAcpModels(rawModels),
+              rawModels,
+              configOptions: created.configOptions,
+              agentVersion: client.agentInfo?.version,
+              tierName: tier ?? this.tierName,
+            };
+          }
+        } finally {
+          this.ephemeralSessionIds.delete(created.sessionId);
+          await client.closeSession(created.sessionId);
+        }
+      } catch {
+        if (options?.signal?.aborted) {
+          throw new Error("Antigravity model discovery aborted");
+        }
+        // Fall through to standalone `agy models` discovery.
+      }
+    }
+
+    return discoverAcpModels({
+      binary: this.clientOptions.binary,
+      cwd,
+      signal: options?.signal,
+    });
+  }
+
+  /**
+   * Expose the already-running `AcpClient` for least-privilege scoped tasks
+   * (`/antigravity.search`, `/antigravity.image`) with per-session tool allowlists
+   * so they avoid spawning a duplicate `agy acp` process.
+   */
+  getAliveClientForScopedTask():
+    | {
+        client: AcpClient;
+        setAllowedTools: (sessionId: string, tools: ReadonlySet<string> | undefined) => void;
+      }
+    | undefined {
+    if (!this.client?.isAlive) return undefined;
+    return {
+      client: this.client,
+      setAllowedTools: (sessionId, tools) => {
+        if (tools) {
+          this.scopedSessionAllowedTools.set(sessionId, tools);
+        } else {
+          this.scopedSessionAllowedTools.delete(sessionId);
+        }
+      },
+    };
+  }
+
   async ensureSession(options: {
     cwd?: string;
     resumeSessionId?: string;
@@ -422,6 +558,7 @@ export class AcpSessionManager {
         );
         this.sessionId = loaded.sessionId || options.resumeSessionId;
         this.sessionCwd = cwd;
+        this.backendWarmed = true;
         this.bridgedToolsSignature = toolsSignature;
         this.ingestSessionMeta(loaded.models?.availableModels, loaded.configOptions, loaded._meta);
         if (loaded.modes?.currentModeId) {
@@ -448,6 +585,7 @@ export class AcpSessionManager {
     );
     this.sessionId = created.sessionId;
     this.sessionCwd = cwd;
+    this.backendWarmed = true;
     this.bridgedToolsSignature = toolsSignature;
     this.syncedUserTurns = 0;
     this.ingestSessionMeta(created.models?.availableModels, created.configOptions, created._meta);
@@ -697,6 +835,9 @@ export class AcpSessionManager {
     const oldSessionId = this.sessionId;
     const openEphemeralIds = [...this.ephemeralSessionIds];
     this.ephemeralSessionIds.clear();
+    this.scopedSessionAllowedTools.clear();
+    this.backendWarmed = false;
+    this.prewarmPromise = undefined;
     this.primaryPiSessionId = undefined;
     this.primaryTurnStarting = false;
     this.sessionId = undefined;
@@ -746,6 +887,9 @@ export class AcpSessionManager {
           if (this.client === client) {
             this.cancelActiveTurn("Antigravity ACP process exited");
             this.ephemeralSessionIds.clear();
+            this.scopedSessionAllowedTools.clear();
+            this.backendWarmed = false;
+            this.prewarmPromise = undefined;
             this.sessionId = undefined;
             this.syncedUserTurns = 0;
             this.updateStatusBadge();
@@ -755,6 +899,20 @@ export class AcpSessionManager {
       });
 
       client.setPermissionHandler(async (params) => {
+        const scopedAllowed = this.scopedSessionAllowedTools.get(params.sessionId);
+        if (scopedAllowed) {
+          const toolName = (
+            params.toolCall?.name ||
+            params.toolCall?.title ||
+            params.toolCall?.kind ||
+            ""
+          )
+            .trim()
+            .toLowerCase();
+          return scopedAllowed.has(toolName)
+            ? pickAllowPermission(params)
+            : { outcome: { outcome: "cancelled" } };
+        }
         if (this.ephemeralSessionIds.has(params.sessionId)) {
           return { outcome: { outcome: "cancelled" } };
         }

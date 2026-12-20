@@ -6,9 +6,14 @@ import type { Api, AssistantMessage, Context, Model, Tool } from "@earendil-work
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   AcpSessionManager,
+  buildPiToolsSystemPromptAppend,
   buildPriorContextHandoff,
   filterPiToolsForAcpBridge,
+  formatCompactPiToolSignatures,
   isInternalPiMcpToolCall,
+  runScopedAcpTask,
+  setSharedAcpTaskClientProvider,
+  shutdownScopedAcpHelper,
   streamAntigravityAcp,
 } from "../src/acp/index.js";
 import { getLastDiagnostics } from "../src/diagnostics/index.js";
@@ -1066,6 +1071,233 @@ try {
 } finally {
   await shrinkManager.shutdown();
   rmSync(shrinkLogDir, { recursive: true, force: true });
+}
+
+// 12. Compact Pi MCP tool signatures in systemPrompt.append eliminate lazy schema reads
+{
+  const sampleTools: Tool[] = [
+    {
+      name: "read",
+      description: "Read file",
+      parameters: {
+        type: "object",
+        properties: { path: { type: "string" } },
+        required: ["path"],
+      },
+    },
+    {
+      name: "eval",
+      description: "Eval",
+      parameters: {
+        type: "object",
+        properties: {
+          code: { type: "string" },
+          language: { type: "string", enum: ["py", "js"] },
+          timeout: { type: "number" },
+        },
+        required: ["language", "code"],
+      },
+    },
+    {
+      name: "bash",
+      description: "Run bash",
+      parameters: {
+        type: "object",
+        properties: {
+          command: { type: "string" },
+          ready: {
+            type: "object",
+            properties: { port: { type: "number" }, host: { type: "string" } },
+          },
+        },
+        required: ["command"],
+      },
+    },
+    {
+      name: "google_search",
+      description: "Filtered native equivalent",
+      parameters: { type: "object", properties: { query: { type: "string" } } },
+    },
+  ];
+  const sigs = formatCompactPiToolSignatures(filterPiToolsForAcpBridge(sampleTools));
+  assert.deepEqual(sigs, [
+    "- read({path:string})",
+    '- eval({code:string, language:"py"|"js", timeout?:number})',
+    "- bash({command:string, ready?:{port?:number, host?:string}})",
+  ]);
+  const append = buildPiToolsSystemPromptAppend(sampleTools);
+  assert.ok(append, "system prompt append generated");
+  assert.match(append, /without reading `mcp\/pi\/\*\.json` first/);
+  assert.match(append, /- eval\(\{code:string, language:"py"\|"js", timeout\?:number\}\)/);
+  assert.ok(!append.includes("- google_search("), "native-equivalent tool omitted from signatures");
+}
+
+// 13. Background prewarm (`session/list`), warm model discovery reuse, and shared scoped task client
+{
+  const PREWARM_AND_REUSE_SERVER = `
+const fs = require("node:fs");
+const logFile = process.env.ACP_PREWARM_LOG;
+const log = (entry) => fs.appendFileSync(logFile, JSON.stringify(entry) + "\\n");
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+let seq = 0;
+let pendingPrompt = null;
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  const lines = buf.split("\\n");
+  buf = lines.pop() || "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      log({ method: "initialize" });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentInfo: { name: "Mock Prewarm ACP", version: "1.6.1" },
+          agentCapabilities: { sessionCapabilities: { list: {}, close: {} } },
+        },
+      });
+    } else if (msg.method === "session/list") {
+      log({ method: "session/list", cwd: msg.params?.cwd });
+      setTimeout(() => {
+        send({ jsonrpc: "2.0", id: msg.id, result: { sessions: [] } });
+      }, 20);
+    } else if (msg.method === "session/new") {
+      seq += 1;
+      const sid = "pw-s" + seq;
+      log({ method: "session/new", sessionId: sid });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          sessionId: sid,
+          models: {
+            availableModels: [
+              { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+              { modelId: "gemini-4-hydrogen-low", name: "Gemini 4 Hydrogen (Low)" },
+            ],
+            currentModelId: "gemini-4-neon-high",
+          },
+          configOptions: [
+            { id: "model", category: "model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }, { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" }] },
+            { id: "thought_level", category: "thought_level", type: "select", currentValue: "high", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
+          ],
+          _meta: { antigravity: { tier: { name: "Mock Tier" } } },
+        },
+      });
+    } else if (msg.method === "session/set_config_option" || msg.method === "session/close") {
+      log({ method: msg.method, sessionId: msg.params?.sessionId });
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "session/prompt") {
+      const sid = msg.params.sessionId;
+      const text = (msg.params.prompt || []).map((b) => b.text || "").join("");
+      log({ method: "session/prompt", sessionId: sid, text });
+      const toolName = text.includes("DENIED_TOOL") ? "bash" : "search_web";
+      pendingPrompt = { id: msg.id, sessionId: sid };
+      send({
+        jsonrpc: "2.0",
+        id: "perm-" + sid + "-" + toolName,
+        method: "session/request_permission",
+        params: {
+          sessionId: sid,
+          toolCall: { toolCallId: "tc-1", name: toolName, title: toolName },
+          options: [
+            { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        },
+      });
+    } else if (typeof msg.id === "string" && msg.id.startsWith("perm-") && pendingPrompt) {
+      const p = pendingPrompt;
+      pendingPrompt = null;
+      const outcome = msg.result?.outcome?.optionId || msg.result?.outcome?.outcome || "cancelled";
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: p.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "perm=" + outcome } },
+        },
+      });
+      send({ jsonrpc: "2.0", id: p.id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+`;
+  const prewarmDir = mkdtempSync(join(tmpdir(), "acp-prewarm-test-"));
+  const prewarmLog = join(prewarmDir, "events.jsonl");
+  const prewarmManager = new AcpSessionManager({
+    clientOptions: {
+      binary: process.execPath,
+      args: ["-e", PREWARM_AND_REUSE_SERVER],
+      env: { ...process.env, ACP_PREWARM_LOG: prewarmLog },
+    },
+  });
+  const readPrewarmEvents = () =>
+    readFileSync(prewarmLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as { method: string; sessionId?: string });
+
+  try {
+    // Concurrent prewarm calls single-flight to one initialize + one session/list, zero session/new
+    await Promise.all([
+      prewarmManager.prewarm({ cwd: prewarmDir }),
+      prewarmManager.prewarm({ cwd: prewarmDir }),
+    ]);
+    await prewarmManager.prewarm({ cwd: prewarmDir });
+    const afterPrewarm = readPrewarmEvents();
+    assert.equal(afterPrewarm.filter((e) => e.method === "initialize").length, 1);
+    assert.equal(afterPrewarm.filter((e) => e.method === "session/list").length, 1);
+    assert.equal(afterPrewarm.filter((e) => e.method === "session/new").length, 0);
+
+    // Warm model discovery reuses the live client (1 ephemeral session/new + closeSession)
+    const discovered = await prewarmManager.discoverModels({ cwd: prewarmDir, force: true });
+    assert.equal(discovered.rawModels.length, 2);
+    assert.equal(discovered.tierName, "Mock Tier");
+    // Non-forced call hits cached availableModels with zero extra session/new RPCs
+    const newCountBeforeCache = readPrewarmEvents().filter((e) => e.method === "session/new").length;
+    const cached = await prewarmManager.discoverModels({ cwd: prewarmDir, force: false });
+    assert.equal(cached.rawModels.length, 2);
+    assert.equal(
+      readPrewarmEvents().filter((e) => e.method === "session/new").length,
+      newCountBeforeCache,
+    );
+
+    // Shared scoped task client reuses the live AcpClient and enforces per-session allowlists
+    setSharedAcpTaskClientProvider(() => prewarmManager.getAliveClientForScopedTask());
+    const allowedRes = await runScopedAcpTask({
+      prompt: "run search",
+      cwd: prewarmDir,
+      allowedTools: new Set(["search_web"]),
+    });
+    assert.equal(allowedRes.text, "perm=allow_once");
+
+    const deniedRes = await runScopedAcpTask({
+      prompt: "run DENIED_TOOL",
+      cwd: prewarmDir,
+      allowedTools: new Set(["search_web"]),
+    });
+    assert.equal(deniedRes.text, "perm=cancelled");
+
+    // Shutting down the helper closes its session without killing the borrowed primary AcpClient
+    await shutdownScopedAcpHelper();
+    assert.equal(prewarmManager.getSnapshot().alive, true);
+    assert.equal(
+      readPrewarmEvents().filter((e) => e.method === "initialize").length,
+      1,
+      "scoped task reused primary AcpClient without spawning a second ACP process",
+    );
+  } finally {
+    setSharedAcpTaskClientProvider(undefined);
+    await shutdownScopedAcpHelper();
+    await prewarmManager.shutdown();
+    rmSync(prewarmDir, { recursive: true, force: true });
+  }
 }
 
 console.log("acp stream, ui bridge & Pi MCP tool loop tests: passed");

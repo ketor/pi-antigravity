@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { redactSecrets } from "../utils/security.js";
 import { isRecord } from "../utils/util.js";
 import {
@@ -9,6 +10,8 @@ import {
   type AcpPromptResult,
   type AcpRequestPermissionParams,
   type AcpRequestPermissionResult,
+  type AcpSessionListParams,
+  type AcpSessionListResult,
   type AcpSessionLoadParams,
   type AcpSessionLoadResult,
   type AcpSessionNewParams,
@@ -21,7 +24,7 @@ const DEFAULT_CLIENT_NAME = "pi-antigravity";
 const DEFAULT_CLIENT_VERSION = "0.17.0";
 const INITIALIZE_TIMEOUT_MS = 20_000;
 const CONTROL_TIMEOUT_MS = 20_000;
-const STOP_GRACE_MS = 1_500;
+const STOP_GRACE_MS = 3_000;
 const MAX_STDERR_LINES = 40;
 
 export type AcpClientOptions = {
@@ -83,6 +86,11 @@ export class AcpClient {
     return this.initResult?.agentCapabilities;
   }
 
+  get supportsSessionList(): boolean {
+    const caps = this.initResult?.agentCapabilities;
+    return Boolean(caps?.sessionCapabilities?.list ?? caps?.session_capabilities?.list);
+  }
+
   get stderrTail(): string {
     return this.stderrLines.join("\n");
   }
@@ -129,6 +137,17 @@ export class AcpClient {
   ): Promise<AcpSessionLoadResult> {
     const rpc = this.requireRpc();
     return rpc.request<AcpSessionLoadResult>("session/load", params, {
+      signal,
+      timeoutMs: CONTROL_TIMEOUT_MS,
+    });
+  }
+
+  async listSessions(
+    params: AcpSessionListParams = {},
+    signal?: AbortSignal,
+  ): Promise<AcpSessionListResult> {
+    const rpc = this.requireRpc();
+    return rpc.request<AcpSessionListResult>("session/list", params, {
       signal,
       timeoutMs: CONTROL_TIMEOUT_MS,
     });
@@ -269,22 +288,31 @@ export class AcpClient {
     this.child = child;
     this.stderrLines.length = 0;
 
+    const stderrDecoder = new StringDecoder("utf8");
     let stderrBuf = "";
+    const pushStderrLine = (rawLine: string) => {
+      const line = redactSecrets(rawLine.replace(/\r$/, ""));
+      if (line.trim()) {
+        this.stderrLines.push(line);
+        if (this.stderrLines.length > MAX_STDERR_LINES) {
+          this.stderrLines.shift();
+        }
+        this.options.onStderr?.(line);
+      }
+    };
     child.stderr.on("data", (chunk: Buffer | string) => {
-      stderrBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      stderrBuf += typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
       let nl = stderrBuf.indexOf("\n");
       while (nl !== -1) {
-        const line = redactSecrets(stderrBuf.slice(0, nl).replace(/\r$/, ""));
+        pushStderrLine(stderrBuf.slice(0, nl));
         stderrBuf = stderrBuf.slice(nl + 1);
-        if (line.trim()) {
-          this.stderrLines.push(line);
-          if (this.stderrLines.length > MAX_STDERR_LINES) {
-            this.stderrLines.shift();
-          }
-          this.options.onStderr?.(line);
-        }
         nl = stderrBuf.indexOf("\n");
       }
+    });
+    child.stderr.on("end", () => {
+      const tail = stderrBuf + stderrDecoder.end();
+      stderrBuf = "";
+      if (tail) pushStderrLine(tail);
     });
 
     const rpc = new AcpRpcConnection(child.stdout, child.stdin, {

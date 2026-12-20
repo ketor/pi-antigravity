@@ -13,6 +13,7 @@ export {
   PiMcpToolBridge,
   buildPiToolsSystemPromptAppend,
   filterPiToolsForAcpBridge,
+  formatCompactPiToolSignatures,
   type IncomingPiToolCall,
   type McpToolCallResult,
   type PiToolCallHandler,
@@ -42,6 +43,8 @@ export {
   type AcpRequestHandler,
   type AcpRequestPermissionParams,
   type AcpRequestPermissionResult,
+  type AcpSessionListParams,
+  type AcpSessionListResult,
   type AcpSessionLoadParams,
   type AcpSessionLoadResult,
   type AcpSessionNewParams,
@@ -78,6 +81,7 @@ export {
   runScopedAcpTask,
   setAgyCreditsEnabled,
   setAgyCreditsEnabledSync,
+  setSharedAcpTaskClientProvider,
   shutdownScopedAcpHelper,
   type AcpImageResult,
   type AcpTaskOptions,
@@ -85,6 +89,7 @@ export {
   type ImageAspectRatio,
   type ParsedImageArgs,
   type ParsedSearchArgs,
+  type SharedAcpTaskClientProvider,
 } from "./tasks.js";
 export {
   ACP_AUTH_SENTINEL,

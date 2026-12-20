@@ -21,7 +21,6 @@ import {
   ACP_MODES,
   AcpSessionManager,
   describeAntigravityTransport,
-  discoverAcpModels,
   executeAcpSearch,
   executeSafeWebFetch,
   fetchAcpUsage,
@@ -34,6 +33,7 @@ import {
   parseSearchCommandArgs,
   runAgyLogin,
   setAgyCreditsEnabled,
+  setSharedAcpTaskClientProvider,
   shutdownScopedAcpHelper,
   streamAntigravityAcp,
 } from "./acp/index.js";
@@ -159,6 +159,7 @@ function isOmpModelRegistry(registry: unknown): registry is OmpModelRegistry {
 export default function (pi: ExtensionAPI): void {
   const acpManager = new AcpSessionManager();
   let persistedAcpSessionId: string | undefined;
+  setSharedAcpTaskClientProvider(() => acpManager.getAliveClientForScopedTask());
 
   if (typeof pi.getMcpServers === "function") {
     acpManager.setMcpServersProvider(() => pi.getMcpServers());
@@ -182,11 +183,14 @@ export default function (pi: ExtensionAPI): void {
 
   registerCompatApiProvider(streamAcpOnly);
 
-  // Refresh the catalog from `agy models` on session start so newly enabled models
-  // are available in both interactive and headless print modes.
+  // Refresh the catalog on session start and pre-warm the `agy acp` backend in
+  // interactive Antigravity sessions so the first prompt avoids the ~3.5s cold boot.
   pi.on("session_start", async (_event, ctx) => {
     acpManager.ui.setContext(ctx);
     persistedAcpSessionId = findPersistedAcpSessionId(ctx);
+    if (ctx.hasUI && ctx.model?.provider === PROVIDER_ID) {
+      void acpManager.prewarm({ cwd: ctx.cwd }).catch(() => {});
+    }
     if (process.env.PI_OFFLINE !== undefined) return;
     let refresh: Promise<unknown> | undefined;
     if (isOmpModelRegistry(ctx.modelRegistry)) {
@@ -225,7 +229,12 @@ export default function (pi: ExtensionAPI): void {
   pi.on("model_select", async (event, ctx) => {
     acpManager.ui.setContext(ctx);
     if (event.model.provider !== PROVIDER_ID) return;
-    if (!acpManager.getSnapshot().alive) return;
+    if (!acpManager.getSnapshot().alive) {
+      if (ctx.hasUI) {
+        void acpManager.prewarm({ cwd: ctx.cwd }).catch(() => {});
+      }
+      return;
+    }
     try {
       await acpManager.syncModelAndThinking({
         modelId: event.model.id,
@@ -286,8 +295,9 @@ export default function (pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", async () => {
     persistedAcpSessionId = undefined;
-    await acpManager.shutdown();
+    setSharedAcpTaskClientProvider(undefined);
     await shutdownScopedAcpHelper();
+    await acpManager.shutdown();
   });
 
   const initialCatalog = getCurrentAntigravityCatalog();
@@ -308,9 +318,11 @@ export default function (pi: ExtensionAPI): void {
       }
       return [...getCurrentAntigravityCatalog().models];
     }
-    const discovered = await discoverAcpModels({
+    const discovered = await acpManager.discoverModels({
       cwd: acpManager.ui.context?.cwd,
       signal: context.signal,
+      force: true,
+      allowStart: acpManager.ui.context?.model?.provider === PROVIDER_ID,
     });
     const next = resolvedCatalog(discovered.catalog, getCurrentAntigravityCatalog());
     if (discovered.catalog.models.length > 0) {
@@ -331,7 +343,11 @@ export default function (pi: ExtensionAPI): void {
   // `fetchDynamicModels`; Pi uses `refreshModels` above. Keep the static
   // catalog registered as an offline/cold-start fallback on both hosts.
   const fetchDynamicModelsHandler = async () => {
-    const discovered = await discoverAcpModels({ cwd: acpManager.ui.context?.cwd });
+    const discovered = await acpManager.discoverModels({
+      cwd: acpManager.ui.context?.cwd,
+      force: true,
+      allowStart: acpManager.ui.context?.model?.provider === PROVIDER_ID,
+    });
     const next = resolvedCatalog(discovered.catalog, getCurrentAntigravityCatalog());
     if (discovered.catalog.models.length > 0) {
       applyAntigravityCatalog(next);
@@ -531,8 +547,11 @@ export default function (pi: ExtensionAPI): void {
         const snap = acpManager.getSnapshot();
         let models = snap.availableModels;
         if (models.length === 0) {
-          if (ctx.hasUI) ctx.ui.notify("Fetching Antigravity models via `agy models`…", "info");
-          const discovered = await discoverAcpModels({ cwd: ctx.cwd });
+          if (ctx.hasUI) ctx.ui.notify("Fetching Antigravity models via `agy`…", "info");
+          const discovered = await acpManager.discoverModels({
+            cwd: ctx.cwd,
+            allowStart: ctx.model?.provider === PROVIDER_ID,
+          });
           models = discovered.rawModels;
         }
         emitCommandOutput(ctx, formatAcpModelsList(models), "info");
@@ -599,7 +618,11 @@ export default function (pi: ExtensionAPI): void {
             throw result.errors.get(PROVIDER_ID)!;
           }
         } else {
-          const discovered = await discoverAcpModels({ cwd: ctx.cwd });
+          const discovered = await acpManager.discoverModels({
+            cwd: ctx.cwd,
+            force: true,
+            allowStart: ctx.model?.provider === PROVIDER_ID,
+          });
           const next = resolvedCatalog(discovered.catalog, getCurrentAntigravityCatalog());
           if (discovered.catalog.models.length > 0) {
             applyAntigravityCatalog(next);
