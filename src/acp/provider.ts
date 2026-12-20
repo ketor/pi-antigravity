@@ -39,7 +39,6 @@ import {
 
 const MAX_HANDOFF_CHARS = 12_000;
 const MAX_HANDOFF_MSG_CHARS = 1_500;
-const TOOL_BATCH_COALESCE_MS = 35;
 const PI_SIDE_SESSION_MARKER = ":side:";
 
 function extractPiTools(context: Context): Tool[] {
@@ -267,8 +266,48 @@ export function streamAntigravityAcp(
         | undefined;
       let streamFinished = false;
 
+      let pendingDeltas: string[] = [];
+      let deltaFlushQueued = false;
+
+      // Keep the first delta immediate for TTFT, then coalesce bursts produced
+      // in the same event-loop turn to avoid redundant OMP markdown renders.
+      const flushPendingDelta = () => {
+        deltaFlushQueued = false;
+        if (!activeBlock || pendingDeltas.length === 0) {
+          pendingDeltas = [];
+          return;
+        }
+        const delta = pendingDeltas.length === 1 ? pendingDeltas[0] : pendingDeltas.join("");
+        pendingDeltas = [];
+        if (activeBlock.kind === "thinking") {
+          activeBlock.block.thinking += delta;
+          stream.push({
+            type: "thinking_delta",
+            contentIndex: activeBlock.index,
+            delta,
+            partial: output,
+          });
+        } else {
+          activeBlock.block.text += delta;
+          stream.push({
+            type: "text_delta",
+            contentIndex: activeBlock.index,
+            delta,
+            partial: output,
+          });
+        }
+      };
+
+      const queueDelta = (delta: string) => {
+        pendingDeltas.push(delta);
+        if (deltaFlushQueued) return;
+        deltaFlushQueued = true;
+        queueMicrotask(flushPendingDelta);
+      };
+
       const closeActiveBlock = () => {
         if (!activeBlock) return;
+        flushPendingDelta();
         if (activeBlock.kind === "thinking") {
           stream.push({
             type: "thinking_end",
@@ -293,20 +332,19 @@ export function streamAntigravityAcp(
           closeActiveBlock();
         }
         if (!activeBlock) {
-          const block: ThinkingContent = { type: "thinking", thinking: "" };
+          const block: ThinkingContent = { type: "thinking", thinking: delta };
           output.content.push(block);
           activeBlock = { kind: "thinking", index: output.content.length - 1, block };
           stream.push({ type: "thinking_start", contentIndex: activeBlock.index, partial: output });
-        }
-        if (activeBlock.kind === "thinking") {
-          activeBlock.block.thinking += delta;
           stream.push({
             type: "thinking_delta",
             contentIndex: activeBlock.index,
             delta,
             partial: output,
           });
+          return;
         }
+        queueDelta(delta);
       };
 
       const appendText = (delta: string) => {
@@ -315,20 +353,19 @@ export function streamAntigravityAcp(
           closeActiveBlock();
         }
         if (!activeBlock) {
-          const block: TextContent = { type: "text", text: "" };
+          const block: TextContent = { type: "text", text: delta };
           output.content.push(block);
           activeBlock = { kind: "text", index: output.content.length - 1, block };
           stream.push({ type: "text_start", contentIndex: activeBlock.index, partial: output });
-        }
-        if (activeBlock.kind === "text") {
-          activeBlock.block.text += delta;
           stream.push({
             type: "text_delta",
             contentIndex: activeBlock.index,
             delta,
             partial: output,
           });
+          return;
         }
+        queueDelta(delta);
       };
 
       let onAbort: (() => void) | undefined;
@@ -645,18 +682,15 @@ export function streamAntigravityAcp(
         const suspendedCalls = new Map<string, IncomingPiToolCall>();
         let currentSink: ActiveAcpTurnSink | undefined;
         let queuedCalls: IncomingPiToolCall[] = [];
-        let batchTimer: ReturnType<typeof setTimeout> | undefined;
+        let batchQueued = false;
         let completedResult: { stopReason?: string; usage?: AcpPromptUsage } | undefined;
         let completedError: { error: Error; aborted: boolean } | undefined;
         let cancelled = false;
         let cleanedUp = false;
 
         const flushToolBatch = () => {
-          if (batchTimer) {
-            clearTimeout(batchTimer);
-            batchTimer = undefined;
-          }
-          if (queuedCalls.length === 0 || !currentSink) return;
+          batchQueued = false;
+          if (cleanedUp || queuedCalls.length === 0 || !currentSink) return;
           const batch = queuedCalls;
           queuedCalls = [];
           currentSink.onToolBatch(batch);
@@ -665,10 +699,7 @@ export function streamAntigravityAcp(
         const cleanupTurn = () => {
           if (cleanedUp) return;
           cleanedUp = true;
-          if (batchTimer) {
-            clearTimeout(batchTimer);
-            batchTimer = undefined;
-          }
+          batchQueued = false;
           unsubUpdates();
           manager.mcpBridge.setToolCallHandler(undefined);
           if (manager.getActiveTurn() === controller) {
@@ -777,8 +808,9 @@ export function streamAntigravityAcp(
           }
           suspendedCalls.set(call.id, call);
           queuedCalls.push(call);
-          if (!batchTimer && currentSink) {
-            batchTimer = setTimeout(flushToolBatch, TOOL_BATCH_COALESCE_MS);
+          if (!batchQueued && currentSink) {
+            batchQueued = true;
+            queueMicrotask(flushToolBatch);
           }
         });
 

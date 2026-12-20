@@ -124,11 +124,21 @@ export class AcpUiBridge {
     const rawTitle = params.title || existing?.title || params.kind || "tool";
     const title = cleanText(redactSecrets(rawTitle), 80) ?? rawTitle;
     const status = params.status || existing?.status || "in_progress";
+    const kind = params.kind ?? existing?.kind;
     const location = formatLocation(params.locations) ?? existing?.location;
+    if (
+      existing &&
+      existing.title === title &&
+      existing.kind === kind &&
+      existing.status === status &&
+      existing.location === location
+    ) {
+      return;
+    }
     this.tools.set(params.toolCallId, {
       id: params.toolCallId,
       title,
-      kind: params.kind ?? existing?.kind,
+      kind,
       status,
       location,
     });

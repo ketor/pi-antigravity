@@ -12,6 +12,7 @@ import {
   streamAntigravityAcp,
 } from "../src/acp/index.js";
 import { getLastDiagnostics } from "../src/diagnostics/index.js";
+import { AcpUiBridge } from "../src/acp/ui.js";
 import { ANTIGRAVITY_API } from "../src/types/types.js";
 
 // Inline mock ACP JSON-RPC stdio server executed via `node -e`.
@@ -104,6 +105,27 @@ process.stdin.on("data", (chunk) => {
           },
         });
         globalThis.__pendingPrompt = { id: msg.id, sessionId, promptText };
+        continue;
+      }
+
+      if (promptText.includes("BURST_STREAM")) {
+        const burst = [];
+        for (let i = 0; i < 64; i++) {
+          burst.push(JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "t" } } },
+          }));
+        }
+        for (let i = 0; i < 64; i++) {
+          burst.push(JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "x" } } },
+          }));
+        }
+        process.stdout.write(burst.join("\\n") + "\\n");
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
         continue;
       }
 
@@ -305,6 +327,64 @@ try {
 }
 
 assert.equal(manager.getSnapshot().alive, false);
+
+// 4b. Same-tick output bursts preserve the first delta and exact final content,
+// while avoiding one OMP render per tiny ACP chunk.
+const burstManager = new AcpSessionManager({
+  clientOptions: { binary: process.execPath, args: ["-e", MOCK_ACP_SERVER] },
+});
+try {
+  const burstStream = streamAntigravityAcp(
+    mockModel,
+    { messages: [{ role: "user", content: "BURST_STREAM", timestamp: 1 }] },
+    undefined,
+    burstManager,
+  );
+  let burstThinkingDeltaCount = 0;
+  let burstTextDeltaCount = 0;
+  for await (const event of burstStream) {
+    if (event.type === "thinking_delta") burstThinkingDeltaCount += 1;
+    if (event.type === "text_delta") burstTextDeltaCount += 1;
+  }
+  const burstResult = await burstStream.result();
+  const burstThinking = burstResult.content.find((block) => block.type === "thinking");
+  const burstText = burstResult.content.find((block) => block.type === "text");
+  assert.ok(burstThinking && burstThinking.type === "thinking");
+  assert.ok(burstText && burstText.type === "text");
+  assert.equal(burstThinking.thinking, "t".repeat(64));
+  assert.equal(burstText.text, "x".repeat(64));
+  assert.equal(burstThinkingDeltaCount, 2, "thinking flushes completely before text starts");
+  assert.equal(burstTextDeltaCount, 2, "first delta is immediate and the remaining burst coalesces");
+} finally {
+  await burstManager.shutdown();
+}
+
+// 4c. Duplicate ACP tool updates must not redraw OMP widgets; visible changes must.
+let widgetRenders = 0;
+const uiBridge = new AcpUiBridge();
+uiBridge.setContext({
+  hasUI: true,
+  ui: {
+    setWorkingMessage: () => {},
+    setWidget: () => {
+      widgetRenders += 1;
+    },
+  },
+} as unknown as ExtensionContext);
+const toolUpdate = {
+  toolCallId: "tool-1",
+  title: "Read file",
+  kind: "read",
+  status: "in_progress",
+  locations: [{ path: "README.md", line: 1 }],
+};
+uiBridge.onToolCall(toolUpdate);
+for (let i = 0; i < 100; i++) uiBridge.onToolCall(toolUpdate);
+assert.equal(widgetRenders, 1, "duplicate visible state renders only once");
+uiBridge.onToolCall({ ...toolUpdate, status: "completed" });
+assert.equal(widgetRenders, 2, "status transitions still render");
+uiBridge.onToolCall({ ...toolUpdate, title: "Read package.json" });
+assert.equal(widgetRenders, 3, "title transitions still render");
 
 // 5. End-to-end Pi MCP tool loop bridge:
 //    Mock ACP server receives `mcpServers: [{ type: "http", name: "pi", url, headers }]`,
