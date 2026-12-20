@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import type { Api, Context, Model, Tool } from "@earendil-works/pi-ai";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Api, AssistantMessage, Context, Model, Tool } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   AcpSessionManager,
@@ -8,6 +11,7 @@ import {
   isInternalPiMcpToolCall,
   streamAntigravityAcp,
 } from "../src/acp/index.js";
+import { getLastDiagnostics } from "../src/diagnostics/index.js";
 import { ANTIGRAVITY_API } from "../src/types/types.js";
 
 // Inline mock ACP JSON-RPC stdio server executed via `node -e`.
@@ -451,6 +455,390 @@ try {
   assert.equal(bridgeManager.getSnapshot().piToolsBridged, 1);
 } finally {
   await bridgeManager.shutdown();
+}
+
+// 6. Concurrent side-channel isolation: `:side:` / distinct sessionId requests
+//    run on temporary ACP sessions, close them, and never cancel the main turn.
+const CONCURRENT_ACP_SERVER = `
+const fs = require("node:fs");
+const logPath = process.env.ACP_TEST_LOG;
+const log = (entry) => { if (logPath) fs.appendFileSync(logPath, JSON.stringify(entry) + "\\n"); };
+let buf = "";
+let sessionCount = 0;
+let mainSessionId = null;
+let sidePromptSeen = false;
+const pending = new Map();
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const finish = (sid, stopReason, text) => {
+  const p = pending.get(sid);
+  if (!p) return;
+  pending.delete(sid);
+  if (text) {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+      },
+    });
+  }
+  send({
+    jsonrpc: "2.0",
+    id: p.id,
+    result: { stopReason, usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+  });
+};
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  const lines = buf.split("\\n");
+  buf = lines.pop() || "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "Concurrent Mock", version: "1.0.0" } } });
+    } else if (msg.method === "session/new") {
+      sessionCount += 1;
+      const sid = "s" + sessionCount;
+      log({ method: "session/new", sessionId: sid });
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid, configOptions: [] } });
+    } else if (msg.method === "session/set_model" || msg.method === "session/set_mode" || msg.method === "session/set_config_option") {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "session/close") {
+      log({ method: "session/close", sessionId: msg.params && msg.params.sessionId });
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "session/cancel") {
+      const sid = msg.params && msg.params.sessionId;
+      log({ method: "session/cancel", sessionId: sid });
+      finish(sid, "cancelled");
+    } else if (msg.method === "session/prompt") {
+      const sid = msg.params.sessionId;
+      const text = (msg.params.prompt || []).map((b) => b.text || "").join("\\n");
+      log({ method: "session/prompt", sessionId: sid, text });
+      pending.set(sid, { id: msg.id });
+      if (!mainSessionId && text.includes("MAIN_PROMPT") && !text.includes("SIDE_PROMPT")) {
+        mainSessionId = sid;
+      }
+      if (text.includes("SIDE_ABORT")) {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "side-start" } } } });
+      } else if (text.includes("SIDE_PROMPT")) {
+        sidePromptSeen = true;
+        setTimeout(() => {
+          finish(sid, "end_turn", "SIDE_OK");
+          if (mainSessionId && pending.has(mainSessionId)) {
+            setTimeout(() => finish(mainSessionId, "end_turn", "MAIN_OK"), 40);
+          }
+        }, 20);
+      } else if (text.includes("MAIN_SLOW")) {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "main-slow-start" } } } });
+        setTimeout(() => finish(sid, "end_turn", "MAIN_SLOW_OK"), 200);
+      } else {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "main-start" } } } });
+        if (sidePromptSeen) {
+          setTimeout(() => finish(mainSessionId, "end_turn", "MAIN_OK"), 60);
+        }
+      }
+    }
+  }
+});
+`;
+
+const sideLogDir = mkdtempSync(join(tmpdir(), "pi-agy-side-"));
+const sideLogPath = join(sideLogDir, "events.jsonl");
+type SideLogEntry = { method: string; sessionId?: string; text?: string };
+const readSideLog = (): SideLogEntry[] =>
+  readFileSync(sideLogPath, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as SideLogEntry);
+const waitForSideLog = async <T>(read: () => T | undefined): Promise<T> => {
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    const value = read();
+    if (value !== undefined) return value;
+    if (Date.now() > deadline) throw new Error("Timed out waiting for ACP side-session log");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+};
+const textOf = (message: AssistantMessage) =>
+  message.content
+    .filter((part): part is { type: "text"; text: string } => part.type === "text")
+    .map((part) => part.text)
+    .join("");
+
+const sideManager = new AcpSessionManager({
+  clientOptions: {
+    binary: process.execPath,
+    args: ["-e", CONCURRENT_ACP_SERVER],
+    env: { ...process.env, ACP_TEST_LOG: sideLogPath },
+  },
+});
+sideManager.ui.setContext(mockCtx);
+sideManager.setPrimaryPiSessionId("pi-main");
+try {
+  const mainCtx: Context = {
+    messages: [{ role: "user", content: "MAIN_PROMPT hello", timestamp: 1 }],
+  };
+  const titleForkCtx: Context = {
+    messages: [
+      { role: "user", content: "MAIN_PROMPT hello", timestamp: 1 },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "partial answer" }],
+        api: ANTIGRAVITY_API,
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "stop",
+        timestamp: 2,
+      },
+      { role: "user", content: "SIDE_PROMPT title", timestamp: 3 },
+    ],
+  };
+
+  const mainStream = streamAntigravityAcp(mockModel, mainCtx, { sessionId: "pi-main" }, sideManager);
+  const titleForkStream = streamAntigravityAcp(
+    mockModel,
+    titleForkCtx,
+    { sessionId: "pi-main:side:title-1", parentSessionId: "pi-main" },
+    sideManager,
+  );
+  const [mainResult, titleForkResult] = await Promise.all([
+    mainStream.result(),
+    titleForkStream.result(),
+  ]);
+  assert.equal(mainResult.stopReason, "stop");
+  assert.match(textOf(mainResult), /MAIN_OK/);
+  assert.equal(titleForkResult.stopReason, "stop");
+  assert.equal(textOf(titleForkResult), "SIDE_OK");
+  await waitForSideLog(() => {
+    const log = readSideLog();
+    const titlePrompt = log.find(
+      (e) => e.method === "session/prompt" && e.text?.includes("SIDE_PROMPT"),
+    );
+    return titlePrompt && log.some((e) => e.method === "session/close" && e.sessionId === titlePrompt.sessionId)
+      ? true
+      : undefined;
+  });
+  const firstLog = readSideLog();
+  const mainSid = firstLog.find(
+    (e) =>
+      e.method === "session/prompt" &&
+      e.text?.includes("MAIN_PROMPT") === true &&
+      !e.text?.includes("SIDE_PROMPT"),
+  )?.sessionId;
+  const sideSid = firstLog.find(
+    (e) => e.method === "session/prompt" && e.text?.includes("SIDE_PROMPT"),
+  )?.sessionId;
+  assert.ok(mainSid && sideSid && mainSid !== sideSid, "side turn must create its own ACP session");
+  assert.ok(firstLog.some((e) => e.method === "session/close" && e.sessionId === sideSid));
+  assert.ok(
+    !firstLog.some((e) => e.method === "session/close" && e.sessionId === mainSid),
+    "ephemeral close must not close the main session",
+  );
+  assert.ok(
+    !firstLog.some((e) => e.method === "session/cancel" && e.sessionId === mainSid),
+    "title fork must not cancel the main turn",
+  );
+  assert.equal(sideManager.getSnapshot().sessionId, mainSid);
+
+  // 6b. Aborting a side turn cancels only its ephemeral session; the main turn completes.
+  const slowMainCtx: Context = {
+    messages: [
+      ...mainCtx.messages,
+      mainResult,
+      { role: "user", content: "MAIN_SLOW second", timestamp: 4 },
+    ],
+  };
+  const slowMainStream = streamAntigravityAcp(
+    mockModel,
+    slowMainCtx,
+    { sessionId: "pi-main" },
+    sideManager,
+  );
+  const sideAbort = new AbortController();
+  const sideAbortStream = streamAntigravityAcp(
+    mockModel,
+    { messages: [{ role: "user", content: "SIDE_ABORT title", timestamp: 5 }] },
+    {
+      sessionId: "pi-main:side:abort-1",
+      parentSessionId: "pi-main",
+      signal: sideAbort.signal,
+    },
+    sideManager,
+  );
+  const abortSid = await waitForSideLog(() => {
+    const entry = readSideLog().find(
+      (e) => e.method === "session/prompt" && e.text?.includes("SIDE_ABORT"),
+    );
+    return entry?.sessionId;
+  });
+  sideAbort.abort();
+  const [sideAbortResult, slowMainResult] = await Promise.all([
+    sideAbortStream.result(),
+    slowMainStream.result(),
+  ]);
+  assert.equal(sideAbortResult.stopReason, "aborted");
+  assert.equal(slowMainResult.stopReason, "stop");
+  assert.match(textOf(slowMainResult), /MAIN_SLOW_OK/);
+  await waitForSideLog(() =>
+    readSideLog().some((e) => e.method === "session/close" && e.sessionId === abortSid)
+      ? true
+      : undefined,
+  );
+  const abortLog = readSideLog();
+  assert.ok(abortLog.some((e) => e.method === "session/cancel" && e.sessionId === abortSid));
+  assert.ok(!abortLog.some((e) => e.method === "session/cancel" && e.sessionId === mainSid));
+
+  // 6c. A distinct sessionId without `:side:` also routes to an ephemeral session.
+  const primaryDiagnostics = { ...getLastDiagnostics() };
+  assert.ok(primaryDiagnostics.endpoint, "primary request must have committed diagnostics");
+  const distinctResult = await streamAntigravityAcp(
+    mockModel,
+    { messages: [{ role: "user", content: "SIDE_PROMPT distinct", timestamp: 6 }] },
+    { sessionId: "pi-other-session" },
+    sideManager,
+  ).result();
+  assert.equal(distinctResult.stopReason, "stop");
+  assert.equal(textOf(distinctResult), "SIDE_OK");
+  await waitForSideLog(() => {
+    const log = readSideLog();
+    const prompt = log.find(
+      (e) => e.method === "session/prompt" && e.text?.includes("SIDE_PROMPT distinct"),
+    );
+    return prompt && log.some((e) => e.method === "session/close" && e.sessionId === prompt.sessionId)
+      ? true
+      : undefined;
+  });
+  const distinctLog = readSideLog();
+  const distinctSid = distinctLog.find(
+    (e) => e.method === "session/prompt" && e.text?.includes("SIDE_PROMPT distinct"),
+  )?.sessionId;
+  assert.ok(distinctSid && distinctSid !== mainSid);
+  assert.equal(sideManager.getSnapshot().sessionId, mainSid);
+  assert.deepEqual(
+    getLastDiagnostics(),
+    primaryDiagnostics,
+    "ephemeral completion must preserve the complete primary diagnostics snapshot",
+  );
+
+  // 6d. Concurrent call without sessionId while primary turn is active routes to ephemeral.
+  const mainConcurrentStream = streamAntigravityAcp(
+    mockModel,
+    {
+      messages: [
+        ...slowMainCtx.messages,
+        slowMainResult,
+        { role: "user", content: "MAIN_SLOW third", timestamp: 7 },
+      ],
+    },
+    { sessionId: "pi-main" },
+    sideManager,
+  );
+  await waitForSideLog(() =>
+    readSideLog().find(
+      (e) => e.method === "session/prompt" && e.text?.includes("MAIN_SLOW third"),
+    ),
+  );
+  const noSidResult = await streamAntigravityAcp(
+    mockModel,
+    { messages: [{ role: "user", content: "SIDE_PROMPT no-sid", timestamp: 8 }] },
+    {},
+    sideManager,
+  ).result();
+  const mainConcurrentResult = await mainConcurrentStream.result();
+  assert.equal(noSidResult.stopReason, "stop");
+  assert.equal(textOf(noSidResult), "SIDE_OK");
+  assert.equal(mainConcurrentResult.stopReason, "stop");
+  assert.match(textOf(mainConcurrentResult), /MAIN_(?:SLOW_)?OK/);
+  await waitForSideLog(() => {
+    const log = readSideLog();
+    const prompt = log.find(
+      (e) => e.method === "session/prompt" && e.text?.includes("SIDE_PROMPT no-sid"),
+    );
+    return prompt && log.some((e) => e.method === "session/close" && e.sessionId === prompt.sessionId)
+      ? true
+      : undefined;
+  });
+  const noSidLog = readSideLog();
+  const noSidSession = noSidLog.find(
+    (e) => e.method === "session/prompt" && e.text?.includes("SIDE_PROMPT no-sid"),
+  )?.sessionId;
+  assert.ok(noSidSession && noSidSession !== mainSid);
+  assert.ok(!noSidLog.some((e) => e.method === "session/cancel" && e.sessionId === mainSid));
+
+  // 6e. Primary session rotation (e.g. OMP `/fresh` preceded by `before_agent_start`)
+  //     resets the old ACP session and binds the new primary sessionId instead of going ephemeral.
+  sideManager.markPrimaryTurnStarting();
+  const freshMainResult = await streamAntigravityAcp(
+    mockModel,
+    { messages: [{ role: "user", content: "MAIN_SLOW after-fresh", timestamp: 9 }] },
+    { sessionId: "pi-main-fresh" },
+    sideManager,
+  ).result();
+  assert.equal(freshMainResult.stopReason, "stop");
+  assert.match(textOf(freshMainResult), /MAIN_SLOW_OK/);
+  const freshMainSid = sideManager.getSnapshot().sessionId;
+  assert.ok(freshMainSid && freshMainSid !== mainSid, "fresh rotation should open a new primary ACP session");
+  assert.equal(sideManager.getPrimaryPiSessionId(), "pi-main-fresh");
+  const freshLog = readSideLog();
+  assert.ok(
+    freshLog.some((e) => e.method === "session/close" && e.sessionId === mainSid),
+    "fresh rotation should close the previous primary ACP session",
+  );
+  assert.ok(
+    !freshLog.some((e) => e.method === "session/close" && e.sessionId === freshMainSid),
+    "new primary ACP session must remain open after turn completes",
+  );
+
+  // 6f. A no-ID side call during primary startup must not join the primary session.
+  const startupMainStream = streamAntigravityAcp(
+    mockModel,
+    { messages: [{ role: "user", content: "MAIN_SLOW startup", timestamp: 10 }] },
+    { sessionId: "pi-main-fresh" },
+    sideManager,
+  );
+  const startupNoSidStream = streamAntigravityAcp(
+    mockModel,
+    { messages: [{ role: "user", content: "SIDE_PROMPT startup-no-sid", timestamp: 11 }] },
+    {},
+    sideManager,
+  );
+  const [startupMainResult, startupNoSidResult] = await Promise.all([
+    startupMainStream.result(),
+    startupNoSidStream.result(),
+  ]);
+  assert.equal(startupMainResult.stopReason, "stop");
+  assert.equal(startupNoSidResult.stopReason, "stop");
+  assert.equal(textOf(startupNoSidResult), "SIDE_OK");
+  const startupLog = readSideLog();
+  const startupMainSid = startupLog.find(
+    (e) => e.method === "session/prompt" && e.text?.includes("MAIN_SLOW startup"),
+  )?.sessionId;
+  const startupNoSid = startupLog.find(
+    (e) => e.method === "session/prompt" && e.text?.includes("SIDE_PROMPT startup-no-sid"),
+  )?.sessionId;
+  assert.ok(
+    startupMainSid && startupNoSid && startupMainSid !== startupNoSid,
+    "no-ID side call during primary startup must use an ephemeral ACP session",
+  );
+  await waitForSideLog(() =>
+    readSideLog().some((e) => e.method === "session/close" && e.sessionId === startupNoSid)
+      ? true
+      : undefined,
+  );
+  assert.ok(!startupLog.some((e) => e.method === "session/cancel" && e.sessionId === startupMainSid));
+} finally {
+  await sideManager.shutdown();
+  rmSync(sideLogDir, { recursive: true, force: true });
 }
 
 console.log("acp stream, ui bridge & Pi MCP tool loop tests: passed");

@@ -26,14 +26,19 @@ function currentBag(): DiagnosticsSnapshot {
   return storage.getStore() ?? lastSnapshot;
 }
 
-/** Run work with an isolated diagnostics bag; commits it to `lastSnapshot` when done. */
-export async function runWithDiagnostics<T>(fn: () => Promise<T>): Promise<T> {
+/** Run work with an isolated diagnostics bag; optionally commit it to `lastSnapshot` when done. */
+export async function runWithDiagnostics<T>(
+  fn: () => Promise<T>,
+  options?: { commit?: boolean },
+): Promise<T> {
   const bag: DiagnosticsSnapshot = {};
   return storage.run(bag, async () => {
     try {
       return await fn();
     } finally {
-      lastSnapshot = { ...bag };
+      if (options?.commit !== false) {
+        lastSnapshot = { ...bag };
+      }
     }
   });
 }

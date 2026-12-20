@@ -45,7 +45,11 @@ import {
   PROVIDER_NAME,
   resolvedCatalog,
 } from "./models/index.js";
-import { ANTIGRAVITY_API, type AntigravityStreamOptions } from "./types/types.js";
+import {
+  ANTIGRAVITY_API,
+  type AntigravityModelConfig,
+  type AntigravityStreamOptions,
+} from "./types/types.js";
 import { isRecord, redactSecrets } from "./utils/index.js";
 
 const ACP_SESSION_ENTRY_TYPE = "antigravity-acp-session";
@@ -134,6 +138,17 @@ function registerCompatApiProvider(streamHandler: StreamHandler): void {
   }
 }
 
+type OmpModelRegistry = {
+  refreshRuntimeProviders(strategy?: string): Promise<unknown>;
+};
+
+function isOmpModelRegistry(registry: unknown): registry is OmpModelRegistry {
+  if (typeof registry !== "object" || registry === null) return false;
+  return (
+    "refreshRuntimeProviders" in registry && typeof registry.refreshRuntimeProviders === "function"
+  );
+}
+
 export default function (pi: ExtensionAPI): void {
   const acpManager = new AcpSessionManager();
   let persistedAcpSessionId: string | undefined;
@@ -166,9 +181,14 @@ export default function (pi: ExtensionAPI): void {
     acpManager.ui.setContext(ctx);
     persistedAcpSessionId = findPersistedAcpSessionId(ctx);
     if (process.env.PI_OFFLINE !== undefined) return;
-    if (typeof ctx.modelRegistry?.refresh !== "function") return;
+    let refresh: Promise<unknown> | undefined;
+    if (isOmpModelRegistry(ctx.modelRegistry)) {
+      refresh = ctx.modelRegistry.refreshRuntimeProviders("online-if-uncached");
+    } else if (typeof ctx.modelRegistry?.refresh === "function") {
+      refresh = ctx.modelRegistry.refresh({ providers: [PROVIDER_ID] });
+    }
+    if (!refresh) return;
     try {
-      const refresh = ctx.modelRegistry.refresh({ providers: [PROVIDER_ID] });
       if (ctx.hasUI) void refresh.catch(() => {});
       else await refresh;
     } catch {
@@ -176,8 +196,23 @@ export default function (pi: ExtensionAPI): void {
     }
   });
 
+  // OMP emits `session_clear` when it rotates the provider session id in place
+  // (`/clear`); Pi's pinned event union does not list it, so widen the call.
+  const onSessionClear = async (_event: unknown, ctx: ExtensionContext) => {
+    acpManager.ui.setContext(ctx);
+    persistedAcpSessionId = undefined;
+    await acpManager.resetSession();
+  };
+  (
+    pi.on as unknown as (
+      event: string,
+      handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void,
+    ) => void
+  )("session_clear", onSessionClear);
+
   pi.on("before_agent_start", (_event, ctx) => {
     acpManager.ui.setContext(ctx);
+    acpManager.markPrimaryTurnStarting();
   });
 
   pi.on("model_select", async (event, ctx) => {
@@ -231,12 +266,19 @@ export default function (pi: ExtensionAPI): void {
 
   const initialCatalog = getCurrentAntigravityCatalog();
 
+  const serializeCatalogModels = (models: AntigravityModelConfig[]) =>
+    models.map((m) => ({
+      ...m,
+      type: "chat" as const,
+      api: ANTIGRAVITY_API,
+      provider: PROVIDER_ID,
+      baseUrl: ACP_BASE_URL,
+    }));
+
   const refreshModelsHandler = async (context: RefreshModelsContext) => {
     if (!context.allowNetwork || context.signal?.aborted) {
       if (context.stored?.models?.length) {
-        return [...context.stored.models] as unknown as ReturnType<
-          typeof getCurrentAntigravityCatalog
-        >["models"];
+        return [...context.stored.models] as unknown as AntigravityModelConfig[];
       }
       return [...getCurrentAntigravityCatalog().models];
     }
@@ -250,19 +292,25 @@ export default function (pi: ExtensionAPI): void {
       if (typeof context.publish === "function") {
         await context.publish({
           persist: {
-            models: next.models.map((m) => ({
-              ...m,
-              type: "chat" as const,
-              api: ANTIGRAVITY_API,
-              provider: PROVIDER_ID,
-              baseUrl: ACP_BASE_URL,
-            })),
+            models: serializeCatalogModels(next.models),
             checkedAt: Date.now(),
           },
         });
       }
     }
     return [...next.models];
+  };
+
+  // OMP's ModelRegistry only refreshes runtime providers through
+  // `fetchDynamicModels`; Pi uses `refreshModels` above. Keep the static
+  // catalog registered as an offline/cold-start fallback on both hosts.
+  const fetchDynamicModelsHandler = async () => {
+    const discovered = await discoverAcpModels({ cwd: acpManager.ui.context?.cwd });
+    const next = resolvedCatalog(discovered.catalog, getCurrentAntigravityCatalog());
+    if (discovered.catalog.models.length > 0) {
+      applyAntigravityCatalog(next);
+    }
+    return serializeCatalogModels(next.models);
   };
 
   const providerConfig = {
@@ -272,6 +320,7 @@ export default function (pi: ExtensionAPI): void {
     apiKey: ACP_AUTH_SENTINEL,
     models: [...initialCatalog.models],
     refreshModels: refreshModelsHandler,
+    fetchDynamicModels: fetchDynamicModelsHandler,
     oauth: {
       name: PROVIDER_NAME,
       // Antigravity access is quota-backed by the user's official `agy` CLI account.
@@ -513,7 +562,9 @@ export default function (pi: ExtensionAPI): void {
     handler: async (_args, ctx) => {
       if (ctx.hasUI) ctx.ui.notify("Refreshing Antigravity models via `agy`…", "info");
       try {
-        if (typeof ctx.modelRegistry?.refresh === "function") {
+        if (isOmpModelRegistry(ctx.modelRegistry)) {
+          await ctx.modelRegistry.refreshRuntimeProviders("online");
+        } else if (typeof ctx.modelRegistry?.refresh === "function") {
           const result = await ctx.modelRegistry.refresh({
             force: true,
             providers: [PROVIDER_ID],

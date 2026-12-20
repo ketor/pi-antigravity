@@ -41,6 +41,13 @@ export type AcpSessionSnapshot = {
   piToolsBridged: number;
 };
 
+export type EphemeralAcpSession = {
+  client: AcpClient;
+  sessionId: string;
+  availableModels: AcpModelInfo[];
+  configOptions: AcpConfigOption[];
+};
+
 /**
  * In-flight ACP `session/prompt` turn that may span multiple Pi `streamSimple`
  * invocations as `agy acp` calls Pi tools via the local `pi` MCP bridge.
@@ -210,6 +217,9 @@ export class AcpSessionManager {
   private readonly clientOptions: AcpClientOptions;
   private readonly enablePiToolsBridge: boolean;
   private client?: AcpClient;
+  private clientStartPromise?: Promise<AcpClient>;
+  private primaryPiSessionId?: string;
+  private primaryTurnStarting = false;
   private sessionId?: string;
   private sessionCwd?: string;
   private bridgedToolsSignature = "";
@@ -224,6 +234,8 @@ export class AcpSessionManager {
   private syncedUserTurns = 0;
   private activeTurnAbortSignal?: AbortSignal;
   private activeTurn?: ActiveAcpTurnController;
+  private primaryTurnPending = false;
+  private readonly ephemeralSessionIds = new Set<string>();
   private unsubscribeUpdates?: () => void;
   private readonly externalUpdateListeners = new Set<AcpSessionUpdateHandler>();
   private getMcpServersFn?: () => readonly RegisteredMcpServer[];
@@ -255,12 +267,52 @@ export class AcpSessionManager {
     this.activeTurnAbortSignal = signal;
   }
 
+  getPrimaryPiSessionId(): string | undefined {
+    return this.primaryPiSessionId;
+  }
+
+  setPrimaryPiSessionId(sessionId: string | undefined): void {
+    const trimmed = typeof sessionId === "string" ? sessionId.trim() : "";
+    this.primaryPiSessionId = trimmed || undefined;
+  }
+
+  markPrimaryTurnStarting(): void {
+    this.primaryTurnStarting = true;
+  }
+
+  isPrimaryTurnStarting(): boolean {
+    return this.primaryTurnStarting;
+  }
+
+  consumePrimaryTurnStarting(): boolean {
+    const pending = this.primaryTurnStarting;
+    this.primaryTurnStarting = false;
+    return pending;
+  }
+
   getActiveTurn(): ActiveAcpTurnController | undefined {
     return this.activeTurn;
   }
 
   setActiveTurn(turn: ActiveAcpTurnController | undefined): void {
     this.activeTurn = turn;
+    if (turn) this.primaryTurnPending = false;
+  }
+
+  reservePrimaryTurn(): void {
+    this.primaryTurnPending = true;
+  }
+
+  releasePrimaryTurn(): void {
+    this.primaryTurnPending = false;
+  }
+
+  isPrimaryTurnPending(): boolean {
+    return this.primaryTurnPending;
+  }
+
+  hasPrimaryTurnInProgress(): boolean {
+    return this.primaryTurnPending || this.activeTurn !== undefined;
   }
 
   cancelActiveTurn(reason?: string): void {
@@ -404,6 +456,125 @@ export class AcpSessionManager {
     return { client, sessionId: this.sessionId, isFresh: true };
   }
 
+  /**
+   * Open an isolated, short-lived ACP session on the shared `agy acp` process
+   * without disturbing the primary session's active turn, metadata, or UI state.
+   */
+  async openEphemeralSession(options: {
+    cwd?: string;
+    signal?: AbortSignal;
+  }): Promise<EphemeralAcpSession> {
+    const cwd = options.cwd || this.ui.context?.cwd || process.cwd();
+    // Shared process startup must not be torn down by a short-lived side-turn timeout.
+    const client = await this.ensureClient(cwd);
+    const created = await client.newSession({ cwd, mcpServers: [] }, options.signal);
+    this.ephemeralSessionIds.add(created.sessionId);
+    return {
+      client,
+      sessionId: created.sessionId,
+      availableModels: created.models?.availableModels ?? [],
+      configOptions: created.configOptions ?? [],
+    };
+  }
+
+  /**
+   * Apply model and thinking level selection to an isolated ephemeral ACP session
+   * without mutating the primary session's tracked configuration.
+   */
+  async syncEphemeralModelAndThinking(
+    session: EphemeralAcpSession,
+    options: {
+      modelId: string;
+      thinkingLevel?: string;
+      signal?: AbortSignal;
+    },
+  ): Promise<string> {
+    if (!session.client.isAlive) {
+      return options.modelId;
+    }
+
+    let configOptions = [...session.configOptions];
+    const modelOption = configOptions.find((opt) => opt.id === "model" || opt.category === "model");
+    const thoughtOption = configOptions.find(
+      (opt) => opt.id === "thought_level" || opt.category === "thought_level",
+    );
+
+    const baseId = stripThinkingSuffix(options.modelId);
+    const modelChoices = (modelOption?.options ?? []).map((o) => o.value);
+
+    if (modelOption && modelChoices.length > 0) {
+      let resolvedModel = modelOption.currentValue;
+      const targetModelValue = modelChoices.includes(options.modelId)
+        ? options.modelId
+        : modelChoices.includes(baseId)
+          ? baseId
+          : undefined;
+
+      if (targetModelValue && targetModelValue !== resolvedModel) {
+        const res = await session.client.setConfigOption(
+          session.sessionId,
+          modelOption.id,
+          targetModelValue,
+          options.signal,
+        );
+        if (res.configOptions?.length) configOptions = res.configOptions;
+        resolvedModel = targetModelValue;
+      }
+
+      const refreshedThought = configOptions.find(
+        (opt) => opt.id === "thought_level" || opt.category === "thought_level",
+      );
+      const thoughtValues = (refreshedThought?.options ?? thoughtOption?.options ?? []).map(
+        (o) => o.value,
+      );
+      const mappedThought = mapThinkingLevelToAcp(options.thinkingLevel, thoughtValues);
+      let resolvedThought = refreshedThought?.currentValue ?? thoughtOption?.currentValue;
+      if (refreshedThought && mappedThought && mappedThought !== resolvedThought) {
+        await session.client.setConfigOption(
+          session.sessionId,
+          refreshedThought.id,
+          mappedThought,
+          options.signal,
+        );
+        resolvedThought = mappedThought;
+      }
+
+      return resolvedThought
+        ? `${resolvedModel ?? targetModelValue ?? options.modelId} (${resolvedThought})`
+        : (resolvedModel ?? targetModelValue ?? options.modelId);
+    }
+
+    let targetRuntime = options.modelId;
+    if (options.thinkingLevel) {
+      try {
+        targetRuntime = getAntigravityRequestModelId(options.modelId, options.thinkingLevel);
+      } catch {
+        targetRuntime = options.modelId;
+      }
+    }
+    const availableIds = new Set(session.availableModels.map((m) => m.modelId));
+    if (availableIds.size > 0 && !availableIds.has(targetRuntime)) {
+      const matched = session.availableModels.find(
+        (m) => m.modelId === options.modelId || m.modelId.startsWith(`${baseId}-`),
+      );
+      if (matched) targetRuntime = matched.modelId;
+    }
+
+    try {
+      await session.client.setModel(session.sessionId, targetRuntime, options.signal);
+    } catch {
+      // Ignore if the server already has the requested model or rejects unknown aliases.
+    }
+    return targetRuntime;
+  }
+
+  async closeEphemeralSession(session: { client: AcpClient; sessionId: string }): Promise<void> {
+    this.ephemeralSessionIds.delete(session.sessionId);
+    if (session.client.isAlive) {
+      await session.client.closeSession(session.sessionId);
+    }
+  }
+
   async syncModelAndThinking(options: {
     modelId: string;
     thinkingLevel?: string;
@@ -504,6 +675,8 @@ export class AcpSessionManager {
   async resetSession(): Promise<void> {
     this.cancelActiveTurn("Antigravity ACP session reset");
     const oldSessionId = this.sessionId;
+    this.primaryPiSessionId = undefined;
+    this.primaryTurnStarting = false;
     this.sessionId = undefined;
     this.sessionCwd = undefined;
     this.bridgedToolsSignature = "";
@@ -521,6 +694,10 @@ export class AcpSessionManager {
     this.ui.clearTurn();
     this.ui.setStatus(undefined);
     const oldSessionId = this.sessionId;
+    const openEphemeralIds = [...this.ephemeralSessionIds];
+    this.ephemeralSessionIds.clear();
+    this.primaryPiSessionId = undefined;
+    this.primaryTurnStarting = false;
     this.sessionId = undefined;
     this.sessionCwd = undefined;
     this.bridgedToolsSignature = "";
@@ -531,9 +708,15 @@ export class AcpSessionManager {
     this.unsubscribeUpdates = undefined;
     const client = this.client;
     this.client = undefined;
+    this.clientStartPromise = undefined;
     if (client) {
-      if (oldSessionId && client.isAlive) {
-        await client.closeSession(oldSessionId);
+      if (client.isAlive) {
+        for (const ephemeralId of openEphemeralIds) {
+          await client.closeSession(ephemeralId);
+        }
+        if (oldSessionId) {
+          await client.closeSession(oldSessionId);
+        }
       }
       await client.stop();
     }
@@ -544,65 +727,85 @@ export class AcpSessionManager {
     if (this.client?.isAlive) {
       return this.client;
     }
-    this.unsubscribeUpdates?.();
-    this.sessionId = undefined;
-    this.syncedUserTurns = 0;
+    if (this.clientStartPromise) {
+      return this.clientStartPromise;
+    }
 
-    const client = this.clientFactory({
-      ...this.clientOptions,
-      cwd,
-      dangerouslySkipPermissions: this.clientOptions.dangerouslySkipPermissions ?? this.autoApprove,
-      onExit: (info) => {
-        if (this.client === client) {
-          this.cancelActiveTurn("Antigravity ACP process exited");
-          this.sessionId = undefined;
-          this.syncedUserTurns = 0;
-          this.updateStatusBadge();
-        }
-        this.clientOptions.onExit?.(info);
-      },
-    });
+    const startPromise = (async () => {
+      this.unsubscribeUpdates?.();
+      this.sessionId = undefined;
+      this.syncedUserTurns = 0;
 
-    client.setPermissionHandler(async (params) => {
-      if (isInternalPiMcpToolCall(params.toolCall, this.mcpBridge.name)) {
-        return pickAllowPermission(params);
-      }
-      return this.ui.requestPermission(params, {
-        autoApprove: this.autoApprove,
-        signal: this.activeTurnAbortSignal,
+      const client = this.clientFactory({
+        ...this.clientOptions,
+        cwd,
+        dangerouslySkipPermissions:
+          this.clientOptions.dangerouslySkipPermissions ?? this.autoApprove,
+        onExit: (info) => {
+          if (this.client === client) {
+            this.cancelActiveTurn("Antigravity ACP process exited");
+            this.ephemeralSessionIds.clear();
+            this.sessionId = undefined;
+            this.syncedUserTurns = 0;
+            this.updateStatusBadge();
+          }
+          this.clientOptions.onExit?.(info);
+        },
       });
+
+      client.setPermissionHandler(async (params) => {
+        if (this.ephemeralSessionIds.has(params.sessionId)) {
+          return { outcome: { outcome: "cancelled" } };
+        }
+        if (isInternalPiMcpToolCall(params.toolCall, this.mcpBridge.name)) {
+          return pickAllowPermission(params);
+        }
+        return this.ui.requestPermission(params, {
+          autoApprove: this.autoApprove,
+          signal: this.activeTurnAbortSignal,
+        });
+      });
+
+      this.unsubscribeUpdates = client.onSessionUpdate((notification) => {
+        this.handleNotification(notification);
+      });
+
+      this.client = client;
+      await client.start(signal);
+      this.updateStatusBadge();
+      return client;
+    })().finally(() => {
+      if (this.clientStartPromise === startPromise) {
+        this.clientStartPromise = undefined;
+      }
     });
 
-    this.unsubscribeUpdates = client.onSessionUpdate((notification) => {
-      this.handleNotification(notification);
-    });
-
-    this.client = client;
-    await client.start(signal);
-    this.updateStatusBadge();
-    return client;
+    this.clientStartPromise = startPromise;
+    return startPromise;
   }
 
   private handleNotification(notification: AcpSessionUpdateNotification): void {
     const update = notification.update;
-    if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
-      this.ingestConfigOptions(update.configOptions as AcpConfigOption[]);
-    } else if (
-      update.sessionUpdate === "current_mode_update" &&
-      typeof update.currentModeId === "string"
-    ) {
-      this.absorbServerMode(update.currentModeId);
-      this.updateStatusBadge();
-    } else if (
-      update.sessionUpdate === "available_commands_update" &&
-      Array.isArray(update.availableCommands)
-    ) {
-      this.availableCommands = update.availableCommands
-        .filter((c): c is Record<string, unknown> => isRecord(c) && typeof c.name === "string")
-        .map((c) => ({
-          name: c.name as string,
-          description: typeof c.description === "string" ? c.description : undefined,
-        }));
+    if (this.sessionId && notification.sessionId === this.sessionId) {
+      if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
+        this.ingestConfigOptions(update.configOptions as AcpConfigOption[]);
+      } else if (
+        update.sessionUpdate === "current_mode_update" &&
+        typeof update.currentModeId === "string"
+      ) {
+        this.absorbServerMode(update.currentModeId);
+        this.updateStatusBadge();
+      } else if (
+        update.sessionUpdate === "available_commands_update" &&
+        Array.isArray(update.availableCommands)
+      ) {
+        this.availableCommands = update.availableCommands
+          .filter((c): c is Record<string, unknown> => isRecord(c) && typeof c.name === "string")
+          .map((c) => ({
+            name: c.name as string,
+            description: typeof c.description === "string" ? c.description : undefined,
+          }));
+      }
     }
 
     for (const listener of this.externalUpdateListeners) {

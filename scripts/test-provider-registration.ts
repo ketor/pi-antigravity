@@ -7,6 +7,7 @@ import register from "../src/index.js";
 
 type RegisteredConfig = {
   apiKey?: string;
+  models?: unknown[];
   oauth?: { isSubscription?: boolean };
 };
 
@@ -55,6 +56,10 @@ registerFetch(api);
 registerImage(api);
 
 assert.equal(registered?.id, "antigravity");
+assert.ok(
+  (registered?.config.models?.length ?? 0) > 0,
+  "OMP keeps a static model catalog for offline cold starts",
+);
 assert.equal(
   registered?.config.apiKey,
   ACP_AUTH_SENTINEL,

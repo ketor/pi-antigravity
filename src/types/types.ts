@@ -50,6 +50,8 @@ export type AntigravityApi = typeof ANTIGRAVITY_API;
 export type AntigravityStreamOptions = Omit<SimpleStreamOptions, "toolChoice" | "reasoning"> & {
   toolChoice?: ToolChoice;
   reasoning?: ThinkingEffort;
+  parentSessionId?: string;
+  disableReasoning?: boolean;
 };
 
 export type GeminiTextPart = { text: string; thoughtSignature?: string };

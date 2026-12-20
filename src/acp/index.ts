@@ -64,6 +64,7 @@ export {
   type AcpSessionSnapshot,
   type ActiveAcpTurnController,
   type ActiveAcpTurnSink,
+  type EphemeralAcpSession,
 } from "./session.js";
 export {
   IMAGE_ASPECT_RATIOS,
