@@ -560,21 +560,18 @@ export class AcpSessionManager {
       }
     }
 
-    const systemAppend = buildPiToolsSystemPromptAppend(piTools);
-    const sessionMeta = systemAppend
-      ? { antigravity: { systemPrompt: { append: systemAppend } } }
-      : undefined;
-
     // Try resuming an existing persisted ACP session when requested.
     // Prefer `session/resume` over `session/load` when supported to avoid
     // replaying multi-megabyte conversation histories that Pi already holds.
+    // Do NOT pass `_meta.antigravity.systemPrompt.append` on resume/load: `agy`
+    // appends it additively to the persisted system prompt, duplicating the Pi
+    // tools instructions on every restart and invalidating the prompt cache.
     if (options.resumeSessionId) {
       try {
         const resumeParams = {
           sessionId: options.resumeSessionId,
           cwd,
           mcpServers,
-          ...(sessionMeta ? { _meta: sessionMeta } : {}),
         };
         let loaded;
         if (client.supportsSessionResume) {
@@ -606,11 +603,14 @@ export class AcpSessionManager {
       }
     }
 
+    const systemAppend = buildPiToolsSystemPromptAppend(piTools);
     const created = await client.newSession(
       {
         cwd,
         mcpServers,
-        ...(sessionMeta ? { _meta: sessionMeta } : {}),
+        ...(systemAppend
+          ? { _meta: { antigravity: { systemPrompt: { append: systemAppend } } } }
+          : {}),
       },
       options.signal,
     );

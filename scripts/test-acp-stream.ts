@@ -1918,19 +1918,25 @@ process.stdin.on("data", (chunk) => {
           ["session/resume"],
           "must prefer session/resume without calling session/load",
         );
-        assert.equal(events[0]?.hasMeta, true, "must forward systemPrompt.append _meta on resume");
+        assert.equal(
+          events[0]?.hasMeta,
+          false,
+          "must not re-send systemPrompt.append _meta on session/resume (avoids duplicate prompt and cache bust)",
+        );
       } else if (mode === "resume-32601") {
         assert.deepEqual(
           events.map((e) => e.method),
           ["session/resume", "session/load"],
           "must fall back to session/load on -32601 method-not-found",
         );
+        assert.equal(events[1]?.hasMeta, false, "must not re-send _meta on fallback session/load");
       } else {
         assert.deepEqual(
           events.map((e) => e.method),
           ["session/load"],
           "must use session/load when resume capability is absent",
         );
+        assert.equal(events[0]?.hasMeta, false, "must not re-send _meta on session/load");
       }
     } finally {
       await mgr.shutdown();
