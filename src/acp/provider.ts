@@ -69,7 +69,14 @@ function extractMessageText(message: Message): string {
   return parts.join("\n").trim();
 }
 
-function userMessageToPromptBlocks(message: Message): AcpPromptBlock[] {
+function isPromptMessage(message: Message): boolean {
+  // Oh My Pi appends `role: "developer"` follow-up/reminder turns (for example
+  // background-process reminders) in addition to standard `user` messages.
+  const role = (message as { role?: string }).role;
+  return role === "user" || role === "developer";
+}
+
+function messageToPromptBlocks(message: Message): AcpPromptBlock[] {
   const blocks: AcpPromptBlock[] = [];
   if (typeof message.content === "string") {
     if (message.content.trim()) {
@@ -87,6 +94,14 @@ function userMessageToPromptBlocks(message: Message): AcpPromptBlock[] {
         blocks.push({ type: "image", data: item.data, mimeType: item.mimeType });
       }
     }
+  }
+  return blocks;
+}
+
+function messagesToPromptBlocks(messages: readonly Message[]): AcpPromptBlock[] {
+  const blocks: AcpPromptBlock[] = [];
+  for (const msg of messages) {
+    blocks.push(...messageToPromptBlocks(msg));
   }
   return blocks;
 }
@@ -119,11 +134,50 @@ function collectTrailingToolResults(messages: readonly Message[]): ToolResultMes
   return results;
 }
 
-function lastUserMessageIndex(messages: readonly Message[]): number {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "user") return i;
+/**
+ * Count conversational prompt turns (contiguous runs of `user`/`developer`
+ * messages separated by assistant/tool-result messages). Counting groups rather
+ * than only `role === "user"` preserves the live ACP session when OMP injects a
+ * `role: "developer"` turn, while still detecting branch/edit shrinkbacks.
+ */
+function countPromptTurns(messages: readonly Message[]): number {
+  let turns = 0;
+  let inPromptTurn = false;
+  for (const msg of messages) {
+    if (isPromptMessage(msg)) {
+      if (!inPromptTurn) {
+        turns++;
+        inPromptTurn = true;
+      }
+    } else if (msg.role === "assistant" || msg.role === "toolResult") {
+      inPromptTurn = false;
+    }
   }
-  return -1;
+  return turns;
+}
+
+function collectTrailingPromptMessages(messages: readonly Message[]): {
+  startIndex: number;
+  promptMessages: Message[];
+} {
+  let lastPromptIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isPromptMessage(messages[i])) {
+      lastPromptIndex = i;
+      break;
+    }
+  }
+  if (lastPromptIndex < 0) {
+    return { startIndex: -1, promptMessages: [] };
+  }
+  let startIndex = lastPromptIndex;
+  while (startIndex > 0 && isPromptMessage(messages[startIndex - 1])) {
+    startIndex--;
+  }
+  return {
+    startIndex,
+    promptMessages: messages.slice(startIndex, lastPromptIndex + 1),
+  };
 }
 
 /**
@@ -160,11 +214,11 @@ function isSideSessionCall(
  */
 export function buildPriorContextHandoff(
   messages: readonly Message[],
-  lastUserIndex: number,
+  lastPromptStartIndex: number,
 ): string | undefined {
   const prior = messages
-    .slice(0, lastUserIndex)
-    .filter((m) => m.role === "user" || m.role === "assistant");
+    .slice(0, lastPromptStartIndex)
+    .filter((m) => isPromptMessage(m) || m.role === "assistant");
   if (prior.length === 0) return undefined;
 
   const lines: string[] = [];
@@ -173,7 +227,8 @@ export function buildPriorContextHandoff(
     const msg = prior[i];
     const text = extractMessageText(msg);
     if (!text) continue;
-    const roleLabel = msg.role === "user" ? "User" : "Assistant";
+    const role = (msg as { role?: string }).role;
+    const roleLabel = role === "user" ? "User" : role === "developer" ? "Developer" : "Assistant";
     const snippet = cleanText(text, MAX_HANDOFF_MSG_CHARS);
     const entry = `[${roleLabel}]: ${snippet}`;
     if (entry.length + 2 > budget && lines.length > 0) break;
@@ -482,16 +537,16 @@ export function streamAntigravityAcp(
 
       try {
         const messages = context.messages ?? [];
-        const userTurnCount = messages.filter((m) => m.role === "user").length;
+        const promptTurnCount = countPromptTurns(messages);
 
         if (ephemeral) {
           if (options?.signal?.aborted) {
             finishWithError(new Error("Antigravity ACP request aborted"), true);
             return;
           }
-          const lastUserIndex = lastUserMessageIndex(messages);
-          if (lastUserIndex < 0) {
-            throw new Error("Antigravity ACP requires a user message to send.");
+          const { startIndex, promptMessages } = collectTrailingPromptMessages(messages);
+          if (startIndex < 0) {
+            throw new Error("Antigravity ACP requires a user or developer message to send.");
           }
 
           const session = await manager.openEphemeralSession({
@@ -510,12 +565,12 @@ export function streamAntigravityAcp(
             signal: options?.signal,
           });
 
-          const promptBlocks = userMessageToPromptBlocks(messages[lastUserIndex]);
+          const promptBlocks = messagesToPromptBlocks(promptMessages);
           if (promptBlocks.length === 0) {
             promptBlocks.push({ type: "text", text: "" });
           }
-          if (lastUserIndex > 0) {
-            const handoff = buildPriorContextHandoff(messages, lastUserIndex);
+          if (startIndex > 0) {
+            const handoff = buildPriorContextHandoff(messages, startIndex);
             if (handoff) {
               promptBlocks.unshift({ type: "text", text: handoff });
             }
@@ -576,7 +631,7 @@ export function streamAntigravityAcp(
                 ephemeralContextTokens !== undefined
                   ? { ...result, contextTokens: ephemeralContextTokens }
                   : result,
-                userTurnCount,
+                promptTurnCount,
               ),
             )
             .catch((err: unknown) => {
@@ -636,7 +691,7 @@ export function streamAntigravityAcp(
               onThinking: appendThinking,
               onText: appendText,
               onToolBatch: (calls) => finishWithToolCalls(existingTurn, calls),
-              onPromptDone: (result) => finishWithDone(result, userTurnCount),
+              onPromptDone: (result) => finishWithDone(result, promptTurnCount),
               onPromptError: (err, aborted) => finishWithError(err, aborted),
             };
 
@@ -670,15 +725,15 @@ export function streamAntigravityAcp(
           manager.cancelActiveTurn("Superseded by new user turn");
         }
 
-        const lastUserIndex = lastUserMessageIndex(messages);
-        if (lastUserIndex < 0) {
-          throw new Error("Antigravity ACP requires a user message to send.");
+        const { startIndex, promptMessages } = collectTrailingPromptMessages(messages);
+        if (startIndex < 0) {
+          throw new Error("Antigravity ACP requires a user or developer message to send.");
         }
 
         // If history shrank or branched relative to what ACP has seen, reset ACP session
         // and do not resume a stale persisted session id.
         const historyShrank =
-          manager.syncedTurnCount > 0 && userTurnCount <= manager.syncedTurnCount;
+          manager.syncedTurnCount > 0 && promptTurnCount <= manager.syncedTurnCount;
         if (historyShrank) {
           await manager.resetSession();
         }
@@ -704,12 +759,12 @@ export function streamAntigravityAcp(
         });
         setLastResolvedRuntimeModel(resolvedModel);
 
-        const promptBlocks = userMessageToPromptBlocks(messages[lastUserIndex]);
+        const promptBlocks = messagesToPromptBlocks(promptMessages);
         if (promptBlocks.length === 0) {
           promptBlocks.push({ type: "text", text: "" });
         }
-        if (ensured.isFresh && lastUserIndex > 0) {
-          const handoff = buildPriorContextHandoff(messages, lastUserIndex);
+        if (ensured.isFresh && startIndex > 0) {
+          const handoff = buildPriorContextHandoff(messages, startIndex);
           if (handoff) {
             promptBlocks.unshift({ type: "text", text: handoff });
           }
@@ -875,7 +930,7 @@ export function streamAntigravityAcp(
           onThinking: appendThinking,
           onText: appendText,
           onToolBatch: (calls) => finishWithToolCalls(controller, calls),
-          onPromptDone: (result) => finishWithDone(result, userTurnCount),
+          onPromptDone: (result) => finishWithDone(result, promptTurnCount),
           onPromptError: (err, aborted) => finishWithError(err, aborted),
         });
 

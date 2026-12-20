@@ -27,6 +27,29 @@ const CONTROL_TIMEOUT_MS = 20_000;
 const STOP_GRACE_MS = 3_000;
 const MAX_STDERR_LINES = 40;
 
+/**
+ * Host bash-tool tracking variables injected by Oh My Pi when running shell
+ * commands. Stripping them from default `agy` child environments prevents `agy`
+ * (and any stdio MCP server daemons `agy` spawns) from being misattributed as
+ * unregistered background jobs of an outer OMP session.
+ */
+const STRIPPED_HOST_JOB_ENV_VARS = [
+  "OMP_BASH_SESSION",
+  "PI_TOOL_CALL_ID",
+  "PI_TOUCH_ID",
+  "PI_TOUCH_SOCK",
+  "PI_TOUCH_SYNC",
+] as const;
+
+export function buildAgyChildEnv(override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (override) return override;
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of STRIPPED_HOST_JOB_ENV_VARS) {
+    delete env[key];
+  }
+  return env;
+}
+
 export type AcpClientOptions = {
   binary?: string;
   args?: string[];
@@ -280,7 +303,7 @@ export class AcpClient {
 
     const child = spawn(binary, args, {
       cwd: this.options.cwd || process.cwd(),
-      env: this.options.env ?? process.env,
+      env: buildAgyChildEnv(this.options.env),
       stdio: ["pipe", "pipe", "pipe"],
     });
 

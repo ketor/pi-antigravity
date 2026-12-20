@@ -7,6 +7,7 @@ import {
   ACP_AUTH_SENTINEL,
   AcpRpcConnection,
   AcpRpcError,
+  buildAgyChildEnv,
   buildCatalogFromAcpModels,
   convertPiMcpServersToAcp,
   discoverAcpModels,
@@ -261,6 +262,42 @@ setTimeout(() => {
     assert.equal(discovered.rawModels[0]?.name, "Gemini 4 Neon 测试🚀 (High)");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// 6. `buildAgyChildEnv` strips OMP bash-job tracking env vars from default child env
+{
+  const saved: Record<string, string | undefined> = {
+    OMP_BASH_SESSION: process.env.OMP_BASH_SESSION,
+    PI_TOOL_CALL_ID: process.env.PI_TOOL_CALL_ID,
+    PI_TOUCH_ID: process.env.PI_TOUCH_ID,
+    PI_TOUCH_SOCK: process.env.PI_TOUCH_SOCK,
+    PI_TOUCH_SYNC: process.env.PI_TOUCH_SYNC,
+    TEST_KEEP_ENV: process.env.TEST_KEEP_ENV,
+  };
+  try {
+    process.env.OMP_BASH_SESSION = "sess-123@9999";
+    process.env.PI_TOOL_CALL_ID = "call_1";
+    process.env.PI_TOUCH_ID = "touch_1";
+    process.env.PI_TOUCH_SOCK = "/tmp/touch.sock";
+    process.env.PI_TOUCH_SYNC = "0";
+    process.env.TEST_KEEP_ENV = "keep-me";
+
+    const sanitized = buildAgyChildEnv();
+    assert.equal(sanitized.OMP_BASH_SESSION, undefined);
+    assert.equal(sanitized.PI_TOOL_CALL_ID, undefined);
+    assert.equal(sanitized.PI_TOUCH_ID, undefined);
+    assert.equal(sanitized.PI_TOUCH_SOCK, undefined);
+    assert.equal(sanitized.PI_TOUCH_SYNC, undefined);
+    assert.equal(sanitized.TEST_KEEP_ENV, "keep-me");
+
+    const explicit = { OMP_BASH_SESSION: "explicit-override", CUSTOM: "1" };
+    assert.equal(buildAgyChildEnv(explicit), explicit);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 }
 

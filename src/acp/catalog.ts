@@ -5,7 +5,7 @@ import { ANTIGRAVITY_MODELS, ANTIGRAVITY_ROUTING } from "../models/models.js";
 import type { ModelInfoRaw } from "../types/types.js";
 import { redactSecrets } from "../utils/security.js";
 import type { AcpConfigOption, AcpModelInfo } from "./protocol.js";
-import { AcpClient } from "./process.js";
+import { AcpClient, buildAgyChildEnv } from "./process.js";
 import { resolveAgyBinary } from "./transport.js";
 
 const CLI_COMMAND_TIMEOUT_MS = 15_000;
@@ -88,7 +88,7 @@ function runAgySubcommand(
     }
     const child = spawn(binary, args, {
       stdio: ["ignore", "pipe", "pipe"],
-      env: process.env,
+      env: buildAgyChildEnv(),
     });
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");

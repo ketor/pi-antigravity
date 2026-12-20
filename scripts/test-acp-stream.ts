@@ -1666,4 +1666,179 @@ process.stdin.on("data", (chunk) => {
   }
 }
 
+// 16. OMP `role: "developer"` follow-up turns preserve live ACP session without replaying prior user prompt
+{
+  const devDir = mkdtempSync(join(tmpdir(), "acp-dev-role-"));
+  const devLogPath = join(devDir, "events.jsonl");
+  const readDevEvents = () =>
+    readFileSync(devLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { method: string; sessionId?: string; text?: string });
+
+  const DEV_MOCK_SERVER = `
+const fs = require("node:fs");
+const logPath = process.env.ACP_DEV_LOG;
+const log = (ev) => fs.appendFileSync(logPath, JSON.stringify(ev) + "\\n");
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+let sessionSeq = 0;
+
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  const lines = buf.split("\\n");
+  buf = lines.pop() || "";
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "Dev Mock", version: "1.0.0" } } });
+    } else if (msg.method === "session/new") {
+      sessionSeq += 1;
+      const sid = "dev-s-" + sessionSeq;
+      log({ method: "session/new", sessionId: sid });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          sessionId: sid,
+          configOptions: [
+            { id: "model", category: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon" }] },
+            { id: "thought_level", category: "thought_level", currentValue: "low", options: [{ value: "low" }] },
+          ],
+        },
+      });
+    } else if (msg.method === "session/close") {
+      log({ method: "session/close", sessionId: msg.params.sessionId });
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "session/prompt") {
+      const sid = msg.params.sessionId;
+      const text = (msg.params.prompt || []).map((b) => b.text || "").join("\\n---\\n");
+      log({ method: "session/prompt", sessionId: sid, text });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ack:" + text } },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+`;
+
+  const devManager = new AcpSessionManager({
+    clientOptions: {
+      binary: process.execPath,
+      args: ["-e", DEV_MOCK_SERVER],
+      env: { ...process.env, ACP_DEV_LOG: devLogPath },
+    },
+  });
+  try {
+    const devModel: Model<Api> = {
+      id: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      api: ANTIGRAVITY_API,
+      provider: "antigravity",
+      baseUrl: "https://antigravity.google",
+      reasoning: true,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 1_000_000,
+      maxTokens: 64_000,
+    };
+
+    const userMsg1 = { role: "user" as const, content: "implement optimization", timestamp: 1 };
+    const s1 = streamAntigravityAcp(
+      devModel,
+      { messages: [userMsg1] },
+      { sessionId: "pi-dev-main", reasoning: "low" },
+      devManager,
+      { cwd: devDir },
+    );
+    const r1 = await s1.result();
+    assert.equal(r1.stopReason, "stop");
+
+    // Turn 2: OMP appends a `role: "developer"` reminder after the assistant reply.
+    const devMsg = {
+      role: "developer",
+      content: [{ type: "text", text: "<system-reminder>bg process notice</system-reminder>" }],
+      timestamp: 2,
+    } as unknown as Context["messages"][number];
+    const s2 = streamAntigravityAcp(
+      devModel,
+      { messages: [userMsg1, r1, devMsg] },
+      { sessionId: "pi-dev-main", reasoning: "low" },
+      devManager,
+      { cwd: devDir },
+    );
+    const r2 = await s2.result();
+    assert.equal(r2.stopReason, "stop");
+
+    // Turn 3: OMP appends consecutive `[developer, user]` messages in one turn.
+    const devMsg2 = {
+      role: "developer",
+      content: "turn-3 reminder",
+      timestamp: 3,
+    } as unknown as Context["messages"][number];
+    const userMsg2 = { role: "user" as const, content: "next question", timestamp: 4 };
+    const s3 = streamAntigravityAcp(
+      devModel,
+      { messages: [userMsg1, r1, devMsg, r2, devMsg2, userMsg2] },
+      { sessionId: "pi-dev-main", reasoning: "low" },
+      devManager,
+      { cwd: devDir },
+    );
+    const r3 = await s3.result();
+    assert.equal(r3.stopReason, "stop");
+
+    // Turn 4: Branching back to Turn 1 with `[developer, user']` must still detect historyShrank and reset.
+    const s4 = streamAntigravityAcp(
+      devModel,
+      { messages: [devMsg2, { role: "user", content: "branched prompt", timestamp: 5 }] },
+      { sessionId: "pi-dev-main", reasoning: "low" },
+      devManager,
+      { cwd: devDir },
+    );
+    const r4 = await s4.result();
+    assert.equal(r4.stopReason, "stop");
+
+    const events = readDevEvents();
+    const sessions = events.filter((e) => e.method === "session/new");
+    assert.equal(
+      sessions.length,
+      2,
+      "turns 1-3 must reuse 1 ACP session; only turn 4 branch shrink should open a second session",
+    );
+    const prompts = events.filter((e) => e.method === "session/prompt");
+    assert.equal(prompts.length, 4);
+    assert.equal(prompts[0]?.sessionId, "dev-s-1");
+    assert.equal(prompts[0]?.text, "implement optimization");
+    assert.equal(prompts[1]?.sessionId, "dev-s-1");
+    assert.equal(
+      prompts[1]?.text,
+      "<system-reminder>bg process notice</system-reminder>",
+      "developer turn must forward developer text instead of replaying prior user prompt",
+    );
+    assert.equal(prompts[2]?.sessionId, "dev-s-1");
+    assert.equal(
+      prompts[2]?.text,
+      "turn-3 reminder\n---\nnext question",
+      "consecutive [developer, user] messages must be sent together in order",
+    );
+    assert.equal(prompts[3]?.sessionId, "dev-s-2");
+    assert.equal(prompts[3]?.text, "turn-3 reminder\n---\nbranched prompt");
+
+    // Verify `buildPriorContextHandoff` preserves prior developer messages.
+    const handoff = buildPriorContextHandoff([userMsg1, r1, devMsg, r2, userMsg2], 4);
+    assert.ok(handoff?.includes("[Developer]: <system-reminder>bg process notice</system-reminder>"));
+  } finally {
+    await devManager.shutdown();
+    rmSync(devDir, { recursive: true, force: true });
+  }
+}
+
 console.log("acp stream, ui bridge & Pi MCP tool loop tests: passed");

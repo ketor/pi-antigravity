@@ -20,6 +20,7 @@ export {
 } from "./mcp-bridge.js";
 export {
   AcpClient,
+  buildAgyChildEnv,
   type AcpClientOptions,
   type AcpPermissionHandler,
   type AcpSessionUpdateHandler,
